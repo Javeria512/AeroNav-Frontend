@@ -2,35 +2,42 @@
  * NewSimRouteScreen.js
  * ---------------------------------------------------------------
  * New simulation · Step 2 of 5 · Map & route
- * Tap the map to add checkpoints between Start and Destination.
+ * Choose the offline map and plan the route on it:
+ * Start → up to 8 checkpoints → Destination.
  *
- * Opened from: Step 1 "Continue", or the CONTINUE card on Home.
+ * Opened from: Step 1 "Continue", the CONTINUE card on Home, or a
+ *              draft in Projects.
  *
  *   Tap on the map   → adds a new checkpoint (before Destination)
+ *   Tap a route row  → Move it (then tap the map) or Remove it
  *   "+ Checkpoint"   → shows a hint to tap the map
- *   Change           → "Choose map" sheet
+ *   Locate button    → zoom to the route / show the whole map
+ *   Change           → "Choose map" sheet (ready maps)
  *   Back             → Step 1 · Video
- *   Start processing → Step 3 · Processing
+ *   Start processing → saves on the workstation and starts the run
+ *                      (POST/PUT /api/simulations with start: true)
+ *                      → Step 3 · Processing
  */
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
-  Image,
   ScrollView,
   TouchableOpacity,
-  Pressable,
+  useWindowDimensions,
   StyleSheet,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Polyline } from 'react-native-svg';
-import { LocateFixed, Plus } from 'lucide-react-native';
+import { LocateFixed, Plus, Info } from 'lucide-react-native';
 import { useTheme } from '../context/ThemeContext';
+import { useData } from '../context/DataContext';
+import { useSimulation, MAX_CHECKPOINTS } from '../context/SimulationContext';
 import { fonts } from '../styles/fonts';
 import { RADIUS, SCREEN_PADDING } from '../styles/layout';
-import images from '../assets/images';
 import StepHeader from '../components/StepHeader';
-import SatelliteView from '../components/SatelliteView';
+import MapPreview from '../components/MapPreview';
+import MapThumb from '../components/MapThumb';
 import RouteMarker from '../components/RouteMarker';
 import MapLegend from '../components/MapLegend';
 import SectionLabel from '../components/SectionLabel';
@@ -39,97 +46,173 @@ import BottomSheet from '../components/BottomSheet';
 import SheetOption from '../components/SheetOption';
 import SimulationMenuSheet from '../components/SimulationMenuSheet';
 import Toast, { useToast } from '../components/Toast';
-import { routePoints, routeMapChoices } from '../data/mockData';
+import {
+  defaultRoutePoints,
+  distanceInMeters,
+  formatCoordinates,
+  isInside,
+  pointLabels,
+  routeLength,
+} from '../utils/geo';
+import { mapDetails } from '../utils/status';
 
-// Latitude/longitude of the top-left and bottom-right of the route,
-// used to turn a tap position on the map into coordinates.
-const START = { x: 0.07, y: 0.25, lat: 33.7216, lon: 73.0507 };
-const END = { x: 0.95, y: 0.85, lat: 33.7155, lon: 73.0623 };
+const MIN_ROUTE_METERS = 50; // the backend refuses shorter routes
 
-/**
- * metersBetween(a, b)
- * Rough distance in metres between two "lat, lon" texts.
- * (1° latitude ≈ 111 km, 1° longitude ≈ 92.3 km here in Islamabad.)
- */
-function metersBetween(a, b) {
-  const [lat1, lon1] = a.split(',').map(Number);
-  const [lat2, lon2] = b.split(',').map(Number);
-  const dy = (lat2 - lat1) * 111000;
-  const dx = (lon2 - lon1) * 92300;
-  return Math.round(Math.sqrt(dx * dx + dy * dy));
+/** A new, unused id for a checkpoint ("cp-1", "cp-2", ...). */
+function newCheckpointId(points) {
+  let n = 1;
+  while (points.some(p => p.id === 'cp-' + n)) {
+    n += 1;
+  }
+  return 'cp-' + n;
 }
 
 export default function NewSimRouteScreen({ navigation }) {
   const { colors } = useTheme();
+  const { maps, findMap, findSimulation, settings } = useData();
+  const { draft, updateDraft, checkStep1, startProcessing } = useSimulation();
   const { toast, showToast } = useToast();
+  const { width: screenWidth } = useWindowDimensions();
 
-  const [points, setPoints] = useState(routePoints);
-  const [mapSize, setMapSize] = useState({ width: 0, height: 0 });
-  const [mapName, setMapName] = useState('Islamabad F-7');
   const [showChooseMap, setShowChooseMap] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
+  const [selectedPointId, setSelectedPointId] = useState(null); // row sheet
+  const [movingPointId, setMovingPointId] = useState(null); // next tap moves it
+  const [zoomToRoute, setZoomToRoute] = useState(false);
+  const [starting, setStarting] = useState(false);
 
-  // Total length of the route = sum of the "+387 m" distances
-  let totalMeters = 0;
-  points.forEach(p => {
-    if (p.distance) {
-      totalMeters += parseInt(p.distance.replace('+', ''), 10);
+  const readyMaps = maps.filter(m => m.status === 'ready');
+  const map = findMap(draft.mapId);
+  const points = draft.points;
+  const labels = pointLabels(points);
+  const coordinateFormat = settings ? settings.coordinates : 'Decimal';
+  const savedRecord = draft.id ? findSimulation(draft.id) : null;
+
+  // No map chosen yet: take the first ready map with a default route
+  useEffect(() => {
+    if (!draft.mapId && readyMaps.length > 0) {
+      updateDraft({
+        mapId: readyMaps[0].id,
+        points: defaultRoutePoints(readyMaps[0]),
+      });
+    } else if (map && map.geo && points.length === 0) {
+      updateDraft({ points: defaultRoutePoints(map) });
     }
-  });
+    // Only when the map or the number of points changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft.mapId, readyMaps.length, points.length, map && map.geo]);
+
+  // Height of the map box: the map's own shape (not too tall)
+  const boxWidth = screenWidth - 2 * SCREEN_PADDING;
+  let mapHeight = boxWidth / 1.47;
+  if (map && map.previewWidth) {
+    mapHeight = Math.min(
+      boxWidth * 1.3,
+      (boxWidth * map.previewHeight) / map.previewWidth,
+    );
+  }
 
   /**
-   * onMapTap(event)
-   * Adds a new checkpoint where the user tapped, just before the
-   * Destination, and updates the numbers and distances.
+   * onMapTap(position)
+   * Moves the point the user chose to move, or adds a new checkpoint
+   * just before the Destination.
    */
-  function onMapTap(event) {
-    if (mapSize.width === 0) {
+  function onMapTap(position) {
+    if (!map || !isInside(map.geo, position)) {
       return;
     }
-    // Tap position as a fraction of the map (0 – 1)
-    const x = event.nativeEvent.locationX / mapSize.width;
-    const y = event.nativeEvent.locationY / mapSize.height;
-
-    // Turn the position into latitude / longitude
-    const lat =
-      START.lat + ((y - START.y) / (END.y - START.y)) * (END.lat - START.lat);
-    const lon =
-      START.lon + ((x - START.x) / (END.x - START.x)) * (END.lon - START.lon);
-    const coords = lat.toFixed(4) + ', ' + lon.toFixed(4);
-
-    const destination = points[points.length - 1];
-    const beforeDestination = points[points.length - 2];
-    const checkpointNumber = points.length - 1; // e.g. 3 when 2 exist
-
+    if (movingPointId) {
+      updateDraft({
+        points: points.map(p =>
+          p.id === movingPointId
+            ? { ...p, lat: position.lat, lng: position.lng }
+            : p,
+        ),
+      });
+      setMovingPointId(null);
+      return;
+    }
+    const checkpointCount = points.length - 2;
+    if (checkpointCount >= MAX_CHECKPOINTS) {
+      showToast('A route can have at most ' + MAX_CHECKPOINTS + ' checkpoints');
+      return;
+    }
     const newPoint = {
-      id: String(checkpointNumber),
-      label: 'Checkpoint ' + checkpointNumber,
-      coords,
-      distance: '+' + metersBetween(beforeDestination.coords, coords) + ' m',
-      x,
-      y,
+      id: newCheckpointId(points),
+      type: 'checkpoint',
+      lat: position.lat,
+      lng: position.lng,
     };
-    const updatedDestination = {
-      ...destination,
-      distance: '+' + metersBetween(coords, destination.coords) + ' m',
-    };
-
     // New list: everything except Destination, then new point, then Destination
     const newPoints = points.slice(0, points.length - 1);
     newPoints.push(newPoint);
-    newPoints.push(updatedDestination);
-    setPoints(newPoints);
+    newPoints.push(points[points.length - 1]);
+    updateDraft({ points: newPoints });
   }
 
-  function chooseMap(name) {
-    setMapName(name);
+  /** Changes the map; keeps the route if it fits on the new map. */
+  function chooseMap(newMap) {
     setShowChooseMap(false);
+    const fits =
+      points.length > 0 && points.every(p => isInside(newMap.geo, p));
+    updateDraft({
+      mapId: newMap.id,
+      points: fits ? points : defaultRoutePoints(newMap),
+    });
+    if (!fits) {
+      showToast('The route was reset to fit “' + newMap.name + '”');
+    }
   }
 
-  // "x1,y1 x2,y2 ..." text for the white SVG line
-  const linePoints = points
-    .map(p => p.x * mapSize.width + ',' + p.y * mapSize.height)
-    .join(' ');
+  function removePoint(id) {
+    setSelectedPointId(null);
+    updateDraft({ points: points.filter(p => p.id !== id) });
+  }
+
+  function startMoving(id) {
+    setSelectedPointId(null);
+    setMovingPointId(id);
+  }
+
+  /**
+   * start()
+   * Checks the inputs here first (clear messages), then lets the
+   * workstation save and start the run.
+   */
+  async function start() {
+    const problem = checkStep1();
+    if (problem) {
+      showToast(problem);
+      return;
+    }
+    if (!map || map.status !== 'ready') {
+      showToast('Choose a map that is ready.');
+      return;
+    }
+    if (routeLength(points) < MIN_ROUTE_METERS) {
+      showToast('The route is too short — move the destination further away.');
+      return;
+    }
+    setStarting(true);
+    try {
+      const record = await startProcessing();
+      navigation.navigate('NewSimProcessing', { id: record.id });
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const totalMeters = routeLength(points);
+  const selectedPoint = points.find(p => p.id === selectedPointId);
+  const selectedIndex = points.findIndex(p => p.id === selectedPointId);
+
+  let hintText = 'Tap the map to add a checkpoint';
+  if (movingPointId) {
+    const index = points.findIndex(p => p.id === movingPointId);
+    hintText = 'Tap the new place of ' + (labels[index] || {}).label;
+  }
 
   return (
     <SafeAreaView
@@ -143,62 +226,90 @@ export default function NewSimRouteScreen({ navigation }) {
       />
 
       <ScrollView contentContainerStyle={styles.content}>
-        {/* ---------- Map with the planned route ---------- */}
-        <SatelliteView
-          zoom={1.3}
-          offsetX={0.12}
-          offsetY={0.12}
-          dim={0.15}
-          style={styles.map}
-        >
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={onMapTap}
-            onLayout={e => setMapSize(e.nativeEvent.layout)}
-          >
-            {/* White line through all points */}
-            <Svg style={StyleSheet.absoluteFill} pointerEvents="none">
-              <Polyline
-                points={linePoints}
-                fill="none"
-                stroke="#FFFFFF"
-                strokeWidth={2.5}
-              />
-            </Svg>
-            {/* The round markers S, 1, 2, ..., D */}
-            {points.map(p => (
-              <View
-                key={p.id}
-                pointerEvents="none"
-                style={[
-                  styles.markerHolder,
-                  {
-                    left: p.x * mapSize.width - 11,
-                    top: p.y * mapSize.height - 11,
-                  },
-                ]}
-              >
-                <RouteMarker id={p.id} size={22} onMap={true} />
-              </View>
-            ))}
-          </Pressable>
-
+        {/* A note from the last run, e.g. "Processing was cancelled." */}
+        {savedRecord && savedRecord.note ? (
           <View
-            pointerEvents="none"
-            style={[styles.hint, { backgroundColor: colors.mapChip }]}
+            style={[
+              styles.card,
+              styles.note,
+              { backgroundColor: colors.card, borderColor: colors.border },
+            ]}
           >
-            <Text style={styles.hintText}>Tap the map to add a checkpoint</Text>
+            <Info size={15} color={colors.amber} />
+            <Text style={[styles.noteText, { color: colors.textSecondary }]}>
+              {savedRecord.note}
+            </Text>
           </View>
-          <TouchableOpacity
-            style={[styles.locate, { backgroundColor: colors.mapChip }]}
-          >
-            <LocateFixed size={17} color="#FFFFFF" />
-          </TouchableOpacity>
-          <MapLegend
-            items={[{ label: 'Planned', color: '#FFFFFF' }]}
-            style={styles.legend}
-          />
-        </SatelliteView>
+        ) : null}
+
+        {/* ---------- Map with the planned route ---------- */}
+        <MapPreview
+          map={map}
+          height={mapHeight}
+          dim={0.15}
+          fitPoints={zoomToRoute ? points : null}
+          onPress={onMapTap}
+          style={styles.map}
+          overlay={
+            map && map.image ? (
+              <>
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.hint,
+                    {
+                      backgroundColor: movingPointId
+                        ? colors.red
+                        : colors.mapChip,
+                    },
+                  ]}
+                >
+                  <Text style={styles.hintText}>{hintText}</Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => setZoomToRoute(!zoomToRoute)}
+                  style={[styles.locate, { backgroundColor: colors.mapChip }]}
+                  accessibilityLabel="Zoom to the route"
+                >
+                  <LocateFixed size={17} color="#FFFFFF" />
+                </TouchableOpacity>
+                <MapLegend
+                  items={[{ label: 'Planned', color: '#FFFFFF' }]}
+                  style={styles.legend}
+                />
+              </>
+            ) : null
+          }
+        >
+          {project => {
+            const placed = points.map(p => project(p.lat, p.lng));
+            return (
+              <>
+                {/* White line through all points */}
+                <Svg style={StyleSheet.absoluteFill}>
+                  <Polyline
+                    points={placed.map(p => p.x + ',' + p.y).join(' ')}
+                    fill="none"
+                    stroke="#FFFFFF"
+                    strokeWidth={2.5}
+                  />
+                </Svg>
+                {/* The round markers S, 1, 2, ..., D */}
+                {points.map((p, i) => (
+                  <View
+                    key={p.id}
+                    style={[
+                      styles.markerHolder,
+                      { left: placed[i].x - 11, top: placed[i].y - 11 },
+                    ]}
+                  >
+                    <RouteMarker id={labels[i].marker} size={22} onMap={true} />
+                  </View>
+                ))}
+              </>
+            );
+          }}
+        </MapPreview>
 
         {/* ---------- Selected map ---------- */}
         <View
@@ -208,13 +319,20 @@ export default function NewSimRouteScreen({ navigation }) {
             { backgroundColor: colors.card, borderColor: colors.border },
           ]}
         >
-          <Image source={images.mapF7} style={styles.mapThumb} />
+          <MapThumb map={map} style={styles.mapThumb} />
           <View style={styles.flex}>
-            <Text style={[styles.mapName, { color: colors.text }]}>
-              {mapName}
+            <Text
+              numberOfLines={1}
+              style={[styles.mapName, { color: colors.text }]}
+            >
+              {map ? map.name : 'No map chosen'}
             </Text>
             <Text style={[styles.small, { color: colors.textSecondary }]}>
-              2.4 km² · 0.5 m/px
+              {map
+                ? mapDetails(map)
+                : readyMaps.length === 0
+                ? 'Add a map in the Maps tab first'
+                : 'Tap Change'}
             </Text>
           </View>
           <TouchableOpacity onPress={() => setShowChooseMap(true)} hitSlop={10}>
@@ -250,31 +368,34 @@ export default function NewSimRouteScreen({ navigation }) {
           ]}
         >
           {points.map((p, index) => (
-            <View
+            <TouchableOpacity
               key={p.id}
+              activeOpacity={0.7}
+              onPress={() => setSelectedPointId(p.id)}
               style={[
                 styles.pointRow,
-                index < points.length - 1 && {
-                  borderBottomWidth: 1,
-                  borderBottomColor: colors.divider,
-                },
+                index < points.length - 1 && [
+                  styles.rowLine,
+                  { borderBottomColor: colors.divider },
+                ],
+                p.id === movingPointId && { backgroundColor: colors.redSoft },
               ]}
             >
-              <RouteMarker id={p.id} size={28} />
+              <RouteMarker id={labels[index].marker} size={28} />
               <View style={styles.pointTexts}>
                 <Text style={[styles.pointLabel, { color: colors.text }]}>
-                  {p.label}
+                  {labels[index].label}
                 </Text>
                 <Text style={[styles.mono, { color: colors.textSecondary }]}>
-                  {p.coords}
+                  {formatCoordinates(p, coordinateFormat)}
                 </Text>
               </View>
-              {p.distance ? (
+              {index > 0 ? (
                 <Text style={[styles.mono, { color: colors.textSecondary }]}>
-                  {p.distance}
+                  +{Math.round(distanceInMeters(points[index - 1], p))} m
                 </Text>
               ) : null}
-            </View>
+            </TouchableOpacity>
           ))}
         </View>
       </ScrollView>
@@ -288,39 +409,76 @@ export default function NewSimRouteScreen({ navigation }) {
           style={styles.backButton}
         />
         <AppButton
-          title="Start processing"
-          onPress={() => navigation.navigate('NewSimProcessing')}
+          title={starting ? 'Starting…' : 'Start processing'}
+          onPress={starting ? undefined : start}
           style={styles.startButton}
         />
       </View>
 
       {/* ---------- Choose map sheet ---------- */}
       <BottomSheet
+        toast={toast}
         visible={showChooseMap}
         title="Choose map"
         onClose={() => setShowChooseMap(false)}
       >
-        {routeMapChoices.map(name => (
+        {readyMaps.length === 0 ? (
+          <Text style={[styles.small, { color: colors.textSecondary }]}>
+            No map is ready yet. Add one in the Maps tab.
+          </Text>
+        ) : null}
+        {readyMaps.map(m => (
           <SheetOption
-            key={name}
-            label={name}
-            selected={name === mapName}
-            onPress={() => chooseMap(name)}
+            key={m.id}
+            label={m.name}
+            selected={m.id === draft.mapId}
+            onPress={() => chooseMap(m)}
           />
         ))}
+      </BottomSheet>
+
+      {/* ---------- Point sheet (move / remove) ---------- */}
+      <BottomSheet
+        toast={toast}
+        visible={Boolean(selectedPoint)}
+        title={selectedIndex >= 0 ? labels[selectedIndex].label : ''}
+        onClose={() => setSelectedPointId(null)}
+      >
+        {selectedPoint ? (
+          <>
+            <Text style={[styles.mono, { color: colors.textSecondary }]}>
+              {formatCoordinates(selectedPoint, coordinateFormat)}
+            </Text>
+            <SheetOption
+              label="Move it (then tap the map)"
+              onPress={() => startMoving(selectedPoint.id)}
+            />
+            {selectedPoint.type === 'checkpoint' ? (
+              <SheetOption
+                label="Remove checkpoint"
+                danger={true}
+                onPress={() => removePoint(selectedPoint.id)}
+              />
+            ) : null}
+          </>
+        ) : null}
       </BottomSheet>
 
       <SimulationMenuSheet
         visible={showMenu}
         onClose={() => setShowMenu(false)}
         navigation={navigation}
+        onMessage={showToast}
       />
-      <Toast toast={toast} bottom={30} />
+      <Toast toast={toast} bottom={90} />
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
+  rowLine: {
+    borderBottomWidth: 1,
+  },
   screen: {
     flex: 1,
   },
@@ -331,9 +489,19 @@ const styles = StyleSheet.create({
     paddingHorizontal: SCREEN_PADDING,
     paddingBottom: 24,
   },
+  note: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 10,
+    marginBottom: 10,
+  },
+  noteText: {
+    flex: 1,
+    fontFamily: fonts.regular,
+    fontSize: 12.5,
+    marginLeft: 8,
+  },
   map: {
-    width: '100%',
-    aspectRatio: 1.47,
     borderRadius: RADIUS,
   },
   markerHolder: {

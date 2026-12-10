@@ -9,13 +9,17 @@
  *   through props. When the user changes Appearance in Settings,
  *   all screens re-render with the new colors automatically.
  *
+ * The choice is remembered on the phone (utils/storage.js), so the
+ * app opens with the same appearance next time.
+ *
  * How to use it inside any component:
  *   const { colors } = useTheme();
  *   <View style={{ backgroundColor: colors.background }} />
  */
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import { useColorScheme } from 'react-native';
 import { darkColors, lightColors } from '../styles/colors';
+import { loadValue, saveValue } from '../utils/storage';
 
 // 1. Create the context (an empty "box" that will hold the theme)
 const ThemeContext = createContext(null);
@@ -29,7 +33,18 @@ export function ThemeProvider({ children }) {
   const phoneScheme = useColorScheme();
 
   // What the user picked in Settings. The design starts in Dark mode.
-  const [appearance, setAppearance] = useState('dark');
+  const [appearance, setAppearanceState] = useState('dark');
+
+  // Read the saved choice once when the app starts
+  useEffect(() => {
+    loadValue('appearance', 'dark').then(setAppearanceState);
+  }, []);
+
+  /** Changes the appearance and remembers it. */
+  function setAppearance(mode) {
+    setAppearanceState(mode);
+    saveValue('appearance', mode);
+  }
 
   // If the user picked "system" we follow the phone's setting
   let activeMode = appearance;

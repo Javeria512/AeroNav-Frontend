@@ -1,7 +1,8 @@
 /**
  * StatGrid.js
  * ---------------------------------------------------------------
- * A card with 4 numbers in a 2 × 2 grid.
+ * A card with numbers in a grid of 2 columns (usually 4 = 2 × 2;
+ * the Report can have 5 or 6, then more rows are added).
  * Used on the Home screen (SIMULATIONS, VALIDATED ...) and on the
  * Report screen (CHECKPOINTS, DESTINATION ERROR ...).
  *
@@ -25,15 +26,20 @@ export default function StatGrid({ items }) {
    * column and a line under the top row, so the grid looks like the design.
    */
   function renderCell(item, index) {
-    const isLeftColumn = index % 2 === 0;
-    const isTopRow = index < 2;
+    // The last row has 1 or 2 cells; every row above it gets a line under it
+    const lastRowStart = items.length - (items.length % 2 === 0 ? 2 : 1);
+    const isLastCellAlone = index === items.length - 1 && index % 2 === 0;
+    const isLeftColumn = index % 2 === 0 && !isLastCellAlone;
+    const isTopRow = index < lastRowStart;
 
     // Choose the color of the small text under the number
     let subColor = colors.textSecondary;
     if (item.subColor === 'green') {
       subColor = colors.green;
-    } else if (item.subColor === 'amber') {
+    } else if (item.subColor === 'amber' || item.subColor === 'orange') {
       subColor = colors.amber;
+    } else if (item.subColor === 'red') {
+      subColor = colors.failRed;
     }
 
     return (
@@ -41,14 +47,15 @@ export default function StatGrid({ items }) {
         key={item.label}
         style={[
           styles.cell,
-          isLeftColumn && {
-            borderRightWidth: 1,
-            borderRightColor: colors.divider,
-          },
-          isTopRow && {
-            borderBottomWidth: 1,
-            borderBottomColor: colors.divider,
-          },
+          isLastCellAlone && styles.fullWidth,
+          isLeftColumn && [
+            styles.rightLine,
+            { borderRightColor: colors.divider },
+          ],
+          isTopRow && [
+            styles.bottomLine,
+            { borderBottomColor: colors.divider },
+          ],
         ]}
       >
         <Text style={[styles.label, { color: colors.textMuted }]}>
@@ -82,6 +89,12 @@ export default function StatGrid({ items }) {
 }
 
 const styles = StyleSheet.create({
+  rightLine: {
+    borderRightWidth: 1,
+  },
+  bottomLine: {
+    borderBottomWidth: 1,
+  },
   card: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -93,6 +106,9 @@ const styles = StyleSheet.create({
     width: '50%',
     paddingHorizontal: 14,
     paddingVertical: 12,
+  },
+  fullWidth: {
+    width: '100%',
   },
   label: {
     fontFamily: fonts.semiBold,

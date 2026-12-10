@@ -1,75 +1,66 @@
 /**
  * ProjectRow.js
  * ---------------------------------------------------------------
- * One simulation in a list: small map picture, name, place · date,
+ * One simulation in a list: small map picture, name, map · date,
  * a status badge and (optionally) a ">" arrow.
  * Used on the Home screen (RECENT) and on the Projects screen.
  *
  * Props:
- *   project     → one item from `projects` in mockData.js
+ *   simulation  → simulation record from the workstation
+ *   map         → the map record it uses (for the picture and the name)
  *   onPress     → function called when the row is tapped
+ *   onLongPress → optional function for a long press (actions sheet)
  *   showChevron → show the ">" arrow on the right (Projects screen)
  *   longDate    → show "30 Sep 2026" instead of "30 Sep"
  *   isLast      → true for the last row (hides the line under it)
  */
 import React from 'react';
-import { View, Text, Image, TouchableOpacity, StyleSheet } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { ChevronRight } from 'lucide-react-native';
 import { useTheme } from '../context/ThemeContext';
 import { fonts } from '../styles/fonts';
+import { formatDate } from '../utils/format';
+import { simulationBadge } from '../utils/status';
 import StatusBadge from './StatusBadge';
-
-/**
- * getStatusLabel(project)
- * Turns the project's status into the text shown inside the badge.
- */
-export function getStatusLabel(project) {
-  if (project.status === 'validated') {
-    return 'Validated';
-  }
-  if (project.status === 'progress') {
-    return project.progress + '%';
-  }
-  if (project.status === 'failed') {
-    return 'Failed';
-  }
-  return 'Draft';
-}
+import MapThumb from './MapThumb';
 
 export default function ProjectRow({
-  project,
+  simulation,
+  map,
   onPress,
+  onLongPress,
   showChevron = false,
   longDate = false,
   isLast = false,
 }) {
   const { colors } = useTheme();
+  const badge = simulationBadge(simulation);
+  const place = map ? map.name : 'Map removed';
+  const date = formatDate(simulation.date || simulation.createdAt, longDate);
 
   return (
     <TouchableOpacity
       activeOpacity={0.7}
       onPress={onPress}
+      onLongPress={onLongPress}
       style={[
         styles.row,
-        !isLast && {
-          borderBottomWidth: 1,
-          borderBottomColor: colors.divider,
-        },
+        !isLast && [styles.rowLine, { borderBottomColor: colors.divider }],
       ]}
     >
-      <Image source={project.image} style={styles.thumb} />
-
+      <MapThumb map={map} style={styles.thumb} />
       <View style={styles.texts}>
-        <Text style={[styles.name, { color: colors.text }]}>
-          {project.name}
+        <Text numberOfLines={1} style={[styles.name, { color: colors.text }]}>
+          {simulation.name}
         </Text>
-        <Text style={[styles.sub, { color: colors.textSecondary }]}>
-          {project.place} · {longDate ? project.date : project.shortDate}
+        <Text
+          numberOfLines={1}
+          style={[styles.sub, { color: colors.textSecondary }]}
+        >
+          {place} · {date}
         </Text>
       </View>
-
-      <StatusBadge status={project.status} label={getStatusLabel(project)} />
-
+      <StatusBadge status={badge.status} label={badge.label} />
       {showChevron ? (
         <ChevronRight
           size={16}
@@ -82,6 +73,9 @@ export default function ProjectRow({
 }
 
 const styles = StyleSheet.create({
+  rowLine: {
+    borderBottomWidth: 1,
+  },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

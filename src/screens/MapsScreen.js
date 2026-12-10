@@ -1,30 +1,38 @@
 /**
  * MapsScreen.js
  * ---------------------------------------------------------------
- * Tab "Maps": all offline satellite maps with their status.
- * Search by name and filter by status (All / Ready / Preparing / Failed).
+ * Tab "Maps": the offline satellite maps on the workstation, with
+ * their status (Ready / Preparing / Failed). Search by name and
+ * filter by status. The list updates by itself while a map is being
+ * prepared (DataContext asks the workstation every 2 seconds).
  *
  * Where you can go from here:
- *   "+" button              → "Add a map" sheet
- *       "Select an area..." → Select area screen
- *   Tap a READY map         → actions sheet:
+ *   "+" button               → "Add a map" sheet
+ *       Upload a GeoTIFF     → file chooser → name → upload with progress
+ *       Select an area...    → Select area screen
+ *   Tap a READY map          → actions sheet:
  *       New simulation on this map → New simulation · Video
  *       Download a new area        → Select area screen
  *       Rename                     → "Rename map" sheet
- *   Tap a PREPARING / FAILED map → information sheet with OK
+ *       Delete                     → confirmation, then delete
+ *   Tap a PREPARING map      → live stage and progress
+ *   Tap a FAILED map         → the reason, Retry / Upload again / Delete
  */
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   View,
   Text,
-  Image,
   ScrollView,
   TouchableOpacity,
+  RefreshControl,
+  Alert,
   StyleSheet,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Plus, ChevronRight, Upload } from 'lucide-react-native';
 import { useTheme } from '../context/ThemeContext';
+import { useData } from '../context/DataContext';
+import { useSimulation } from '../context/SimulationContext';
 import { fonts } from '../styles/fonts';
 import { RADIUS, SCREEN_PADDING, scale } from '../styles/layout';
 import SearchBar from '../components/SearchBar';
@@ -34,47 +42,58 @@ import BottomSheet from '../components/BottomSheet';
 import SheetOption from '../components/SheetOption';
 import AppButton from '../components/AppButton';
 import TextField from '../components/TextField';
-import { maps as initialMaps } from '../data/mockData';
-
-// Text for each status badge
-const STATUS_LABELS = {
-  ready: 'Ready',
-  preparing: 'Preparing',
-  failed: 'Failed',
-};
+import MapThumb from '../components/MapThumb';
+import ProgressBar from '../components/ProgressBar';
+import Toast, { useToast } from '../components/Toast';
+import * as aeronav from '../api/aeronav';
+import { pickFile } from '../utils/filePicker';
+import { formatBytes } from '../utils/format';
+import { MAP_STATUS_LABELS, mapDetails } from '../utils/status';
 
 export default function MapsScreen({ navigation }) {
   const { colors } = useTheme();
+  const { maps, connection, refresh, findMap } = useData();
+  const { startNew } = useSimulation();
+  const { toast, showToast } = useToast();
 
-  // The list of maps (kept in state so "Rename" can change a name)
-  const [mapList, setMapList] = useState(initialMaps);
   const [searchText, setSearchText] = useState('');
   const [filter, setFilter] = useState('all');
+  const [refreshing, setRefreshing] = useState(false);
 
-  // Which sheet is open: null | 'add' | 'actions' | 'info' | 'rename'
+  // Which sheet is open: null | 'add' | 'actions' | 'info' | 'rename' | 'upload'
   const [openSheet, setOpenSheet] = useState(null);
-  // The map the user tapped
-  const [selectedMap, setSelectedMap] = useState(null);
+  // Id of the map the user tapped (we read the newest record by id,
+  // so the info sheet shows live progress)
+  const [selectedId, setSelectedId] = useState(null);
+  const selectedMap = selectedId ? findMap(selectedId) : null;
   // Text inside the Rename box
   const [newName, setNewName] = useState('');
+  const [busy, setBusy] = useState(false); // a request is running
+
+  // GeoTIFF upload: chosen file, name, progress (0 – 1) or null
+  const [uploadFileInfo, setUploadFileInfo] = useState(null);
+  const [uploadName, setUploadName] = useState('');
+  const [uploadProgress, setUploadProgress] = useState(null);
+  const [uploadTargetId, setUploadTargetId] = useState(null); // "upload again"
+  const cancelUpload = useRef(null);
 
   /**
    * countByStatus(status)
    * How many maps have this status (used for "Ready 4" etc.)
    */
   function countByStatus(status) {
-    return mapList.filter(m => m.status === status).length;
+    return maps.filter(m => m.status === status).length;
   }
 
   const filterOptions = [
-    { key: 'all', label: 'All ' + mapList.length },
+    { key: 'all', label: 'All ' + maps.length },
     { key: 'ready', label: 'Ready ' + countByStatus('ready') },
     { key: 'preparing', label: 'Preparing ' + countByStatus('preparing') },
     { key: 'failed', label: 'Failed ' + countByStatus('failed') },
   ];
 
   // Apply the status filter and the search text
-  const visibleMaps = mapList.filter(m => {
+  const visibleMaps = maps.filter(m => {
     const matchesFilter = filter === 'all' || m.status === filter;
     const matchesSearch = m.name
       .toLowerCase()
@@ -82,30 +101,36 @@ export default function MapsScreen({ navigation }) {
     return matchesFilter && matchesSearch;
   });
 
+  async function onPullToRefresh() {
+    setRefreshing(true);
+    await refresh();
+    setRefreshing(false);
+  }
+
   /**
    * onMapPress(map)
    * Ready maps show the actions sheet, the others show an info sheet.
    */
   function onMapPress(map) {
-    setSelectedMap(map);
-    if (map.status === 'ready') {
-      setOpenSheet('actions');
-    } else {
-      setOpenSheet('info');
-    }
+    setSelectedId(map.id);
+    setOpenSheet(map.status === 'ready' ? 'actions' : 'info');
   }
 
   function closeSheet() {
     setOpenSheet(null);
   }
 
-  /**
-   * goTo(screenName)
-   * Closes the sheet and opens another screen.
-   */
-  function goTo(screenName) {
+  // ---------- Actions on a ready map ----------
+
+  function newSimulationOnMap() {
     setOpenSheet(null);
-    navigation.navigate(screenName);
+    startNew(selectedMap.id);
+    navigation.navigate('NewSimVideo');
+  }
+
+  function downloadNewArea() {
+    setOpenSheet(null);
+    navigation.navigate('SelectArea');
   }
 
   function startRename() {
@@ -115,38 +140,170 @@ export default function MapsScreen({ navigation }) {
 
   /**
    * saveRename()
-   * Replaces the old name with the new one in the list.
+   * Sends the new name to the workstation (PATCH /api/maps/{id}).
    */
-  function saveRename() {
-    const updatedList = mapList.map(m => {
-      if (m.id === selectedMap.id) {
-        return { ...m, name: newName };
+  async function saveRename() {
+    setBusy(true);
+    try {
+      await aeronav.renameMap(selectedMap.id, newName);
+      await refresh();
+      setOpenSheet(null);
+      showToast('Map renamed');
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * confirmDelete()
+   * Asks first, then deletes the map and all its files on the Lab PC.
+   */
+  function confirmDelete() {
+    const map = selectedMap;
+    setOpenSheet(null);
+    const used =
+      map.usedBy > 0
+        ? ' It is used by ' +
+          map.usedBy +
+          (map.usedBy === 1 ? ' simulation' : ' simulations') +
+          ', which can then not run again.'
+        : '';
+    Alert.alert(
+      'Delete “' + map.name + '”?',
+      'The map, its tiles and its search index are removed from the Lab PC.' +
+        used,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await aeronav.deleteMap(map.id);
+              await refresh();
+              showToast('Map deleted');
+            } catch (error) {
+              showToast(error.message);
+            }
+          },
+        },
+      ],
+    );
+  }
+
+  // ---------- Failed maps ----------
+
+  /** Prepares a failed map again (POST /api/maps/{id}/retry). */
+  async function retry() {
+    setBusy(true);
+    try {
+      await aeronav.retryMap(selectedMap.id);
+      await refresh();
+      setOpenSheet(null);
+      showToast('Preparing the map again');
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // ---------- GeoTIFF upload ----------
+
+  /**
+   * chooseGeoTiff(targetId)
+   * Opens the file chooser. targetId = null for a new map, or the id
+   * of a failed map to upload its file again.
+   */
+  async function chooseGeoTiff(targetId) {
+    setOpenSheet(null);
+    try {
+      const file = await pickFile('geotiff');
+      if (!file) {
+        return; // cancelled
       }
-      return m;
-    });
-    setMapList(updatedList);
+      setUploadFileInfo(file);
+      setUploadTargetId(targetId);
+      setUploadName(file.name.replace(/\.(tif|tiff)$/i, ''));
+      setUploadProgress(null);
+      setOpenSheet('upload');
+    } catch (error) {
+      showToast(error.message);
+    }
+  }
+
+  /** Sends the GeoTIFF to the workstation with a progress bar. */
+  async function startUpload() {
+    setUploadProgress(0);
+    try {
+      if (uploadTargetId) {
+        await aeronav.uploadMapAgain(
+          uploadTargetId,
+          uploadFileInfo,
+          setUploadProgress,
+          cancelUpload,
+        );
+      } else {
+        await aeronav.uploadMap(
+          uploadFileInfo,
+          uploadName,
+          setUploadProgress,
+          cancelUpload,
+        );
+      }
+      await refresh();
+      setOpenSheet(null);
+      showToast('Uploaded · the Lab PC is preparing the map');
+    } catch (error) {
+      setUploadProgress(null);
+      showToast(error.message);
+    }
+  }
+
+  function closeUploadSheet() {
+    if (uploadProgress !== null && cancelUpload.current) {
+      cancelUpload.current(); // stop a running upload
+    }
     setOpenSheet(null);
   }
 
-  // Message shown in the info sheet for maps that are not ready
+  // ---------- Text of the info sheet ----------
   let infoText = '';
   if (selectedMap && selectedMap.status === 'preparing') {
     infoText =
-      'Still building the search index (about 4 minutes left). We’ll notify you when it’s ready.';
+      'The Lab PC is preparing this map: ' +
+      mapDetails(selectedMap) +
+      '. It can be used in a simulation when it is ready.';
   } else if (selectedMap && selectedMap.status === 'failed') {
-    infoText =
-      'This file has no location data, so it can’t be used. Upload a GeoTIFF that includes coordinates.';
+    infoText = selectedMap.note || 'The preparation of this map failed.';
   }
+  const isUploadedMap =
+    selectedMap && selectedMap.request && selectedMap.request.kind === 'upload';
 
   return (
     <SafeAreaView
       edges={['top']}
       style={[styles.screen, { backgroundColor: colors.background }]}
     >
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onPullToRefresh}
+            tintColor={colors.text}
+          />
+        }
+      >
         {/* "+" button in the top-right corner */}
         <View style={styles.topRow}>
-          <TouchableOpacity onPress={() => setOpenSheet('add')} hitSlop={10}>
+          <TouchableOpacity
+            onPress={() => setOpenSheet('add')}
+            hitSlop={10}
+            accessibilityLabel="Add a map"
+          >
             <Plus size={22} color={colors.text} />
           </TouchableOpacity>
         </View>
@@ -178,16 +335,19 @@ export default function MapsScreen({ navigation }) {
               { backgroundColor: colors.card, borderColor: colors.border },
             ]}
           >
-            <Image source={map.image} style={styles.mapImage} />
+            <MapThumb map={map} style={styles.mapImage} />
             {/* Status badge on top of the picture */}
             <View
               style={[styles.badgeHolder, { backgroundColor: colors.mapChip }]}
             >
               <StatusBadge
                 status={map.status}
-                label={STATUS_LABELS[map.status]}
+                label={MAP_STATUS_LABELS[map.status] || map.status}
               />
             </View>
+            {map.status === 'preparing' ? (
+              <ProgressBar value={(map.progress || 0) / 100} />
+            ) : null}
 
             <View style={styles.mapInfo}>
               <View style={styles.flex}>
@@ -195,9 +355,10 @@ export default function MapsScreen({ navigation }) {
                   {map.name}
                 </Text>
                 <Text
+                  numberOfLines={2}
                   style={[styles.mapDetails, { color: colors.textSecondary }]}
                 >
-                  {map.details}
+                  {mapDetails(map)}
                 </Text>
               </View>
               <ChevronRight size={16} color={colors.textSecondary} />
@@ -207,26 +368,35 @@ export default function MapsScreen({ navigation }) {
 
         {visibleMaps.length === 0 ? (
           <Text style={[styles.empty, { color: colors.textSecondary }]}>
-            No maps found
+            {connection === 'offline'
+              ? 'The Lab PC cannot be reached right now.'
+              : maps.length === 0
+              ? 'No maps yet. Tap “+” to add one.'
+              : 'No maps found'}
           </Text>
         ) : null}
       </ScrollView>
 
       {/* ---------- "Add a map" sheet ---------- */}
       <BottomSheet
+        toast={toast}
         visible={openSheet === 'add'}
         title="Add a map"
         onClose={closeSheet}
       >
-        <View style={[styles.dropZone, { borderColor: colors.border }]}>
+        <TouchableOpacity
+          activeOpacity={0.7}
+          onPress={() => chooseGeoTiff(null)}
+          style={[styles.dropZone, { borderColor: colors.border }]}
+        >
           <Upload size={20} color={colors.text} />
           <Text style={[styles.dropTitle, { color: colors.text }]}>
-            Drop a GeoTIFF here
+            Upload a GeoTIFF
           </Text>
           <Text style={[styles.dropSub, { color: colors.textSecondary }]}>
-            or click to browse · .tif .tiff up to 4 GB
+            Tap to choose a file · .tif .tiff up to 4 GB
           </Text>
-        </View>
+        </TouchableOpacity>
 
         <View style={styles.orRow}>
           <View style={[styles.orLine, { backgroundColor: colors.border }]} />
@@ -240,7 +410,7 @@ export default function MapsScreen({ navigation }) {
           title="Select an area on the map instead"
           variant="secondary"
           small={true}
-          onPress={() => goTo('SelectArea')}
+          onPress={downloadNewArea}
         />
         <View style={styles.sheetButtons}>
           <AppButton
@@ -252,25 +422,81 @@ export default function MapsScreen({ navigation }) {
         </View>
       </BottomSheet>
 
+      {/* ---------- Upload sheet (name + progress) ---------- */}
+      <BottomSheet
+        toast={toast}
+        visible={openSheet === 'upload'}
+        title={uploadTargetId ? 'Upload the GeoTIFF again' : 'Upload a GeoTIFF'}
+        onClose={closeUploadSheet}
+      >
+        {uploadFileInfo ? (
+          <Text style={[styles.fileLine, { color: colors.textSecondary }]}>
+            {uploadFileInfo.name} · {formatBytes(uploadFileInfo.size)}
+          </Text>
+        ) : null}
+        {!uploadTargetId ? (
+          <>
+            <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+              Map name
+            </Text>
+            <TextField value={uploadName} onChangeText={setUploadName} />
+          </>
+        ) : null}
+        {uploadProgress !== null ? (
+          <View style={styles.uploadProgress}>
+            <View style={styles.rowBetween}>
+              <Text style={[styles.monoText, { color: colors.textSecondary }]}>
+                Uploading to the Lab PC
+              </Text>
+              <Text style={[styles.monoText, { color: colors.textSecondary }]}>
+                {Math.round(uploadProgress * 100)}%
+              </Text>
+            </View>
+            <ProgressBar value={uploadProgress} color={colors.red} />
+          </View>
+        ) : null}
+        <View style={styles.sheetButtons}>
+          <AppButton
+            title="Cancel"
+            variant="secondary"
+            small={true}
+            onPress={closeUploadSheet}
+          />
+          {uploadProgress === null ? (
+            <AppButton
+              title="Upload"
+              small={true}
+              onPress={startUpload}
+              style={styles.buttonGap}
+            />
+          ) : null}
+        </View>
+      </BottomSheet>
+
       {/* ---------- Actions sheet (ready maps) ---------- */}
       <BottomSheet
+        toast={toast}
         visible={openSheet === 'actions'}
         title={selectedMap ? selectedMap.name : ''}
         onClose={closeSheet}
       >
+        {selectedMap ? (
+          <Text style={[styles.sheetSub, { color: colors.textSecondary }]}>
+            {mapDetails(selectedMap)}
+          </Text>
+        ) : null}
         <SheetOption
           label="New simulation on this map"
-          onPress={() => goTo('NewSimVideo')}
+          onPress={newSimulationOnMap}
         />
-        <SheetOption
-          label="Download a new area"
-          onPress={() => goTo('SelectArea')}
-        />
+        <SheetOption label="Download a new area" onPress={downloadNewArea} />
         <SheetOption label="Rename" onPress={startRename} />
+        <SheetOption label="Delete" danger={true} onPress={confirmDelete} />
       </BottomSheet>
 
       {/* ---------- Info sheet (preparing / failed maps) ---------- */}
       <BottomSheet
+        toast={toast}
         visible={openSheet === 'info'}
         title={selectedMap ? selectedMap.name : ''}
         onClose={closeSheet}
@@ -278,13 +504,38 @@ export default function MapsScreen({ navigation }) {
         <Text style={[styles.infoText, { color: colors.textSecondary }]}>
           {infoText}
         </Text>
+        {selectedMap && selectedMap.status === 'preparing' ? (
+          <ProgressBar value={(selectedMap.progress || 0) / 100} />
+        ) : null}
+        {selectedMap && selectedMap.status === 'failed' ? (
+          <View style={styles.failedOptions}>
+            <SheetOption label="Try again" onPress={retry} />
+            {isUploadedMap ? (
+              <SheetOption
+                label="Upload the GeoTIFF again"
+                onPress={() => chooseGeoTiff(selectedMap.id)}
+              />
+            ) : null}
+            <SheetOption label="Delete" danger={true} onPress={confirmDelete} />
+          </View>
+        ) : null}
         <View style={styles.sheetButtons}>
+          {selectedMap && selectedMap.status === 'preparing' ? (
+            <AppButton
+              title="Delete"
+              variant="secondary"
+              small={true}
+              onPress={confirmDelete}
+              style={styles.buttonRightGap}
+            />
+          ) : null}
           <AppButton title="OK" small={true} onPress={closeSheet} />
         </View>
       </BottomSheet>
 
       {/* ---------- Rename sheet ---------- */}
       <BottomSheet
+        toast={toast}
         visible={openSheet === 'rename'}
         title="Rename map"
         onClose={closeSheet}
@@ -306,13 +557,15 @@ export default function MapsScreen({ navigation }) {
             onPress={closeSheet}
           />
           <AppButton
-            title="Save"
+            title={busy ? 'Saving…' : 'Save'}
             small={true}
             onPress={saveRename}
             style={styles.buttonGap}
           />
         </View>
       </BottomSheet>
+
+      <Toast toast={toast} bottom={30} />
     </SafeAreaView>
   );
 }
@@ -333,6 +586,11 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     height: 30,
     justifyContent: 'center',
+  },
+  rowBetween: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
   },
   pageTitle: {
     fontFamily: fonts.condensedBold,
@@ -421,14 +679,38 @@ const styles = StyleSheet.create({
   buttonGap: {
     marginLeft: 8,
   },
+  buttonRightGap: {
+    marginRight: 8,
+  },
   infoText: {
     fontFamily: fonts.regular,
     fontSize: 14,
     lineHeight: 21,
   },
+  sheetSub: {
+    fontFamily: fonts.regular,
+    fontSize: 12.5,
+    marginBottom: 6,
+  },
+  failedOptions: {
+    marginTop: 10,
+  },
   fieldLabel: {
     fontFamily: fonts.regular,
     fontSize: 12,
     marginBottom: 6,
+    marginTop: 6,
+  },
+  fileLine: {
+    fontFamily: fonts.mono,
+    fontSize: 12.5,
+    marginBottom: 6,
+  },
+  uploadProgress: {
+    marginTop: 16,
+  },
+  monoText: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
   },
 });

@@ -9,14 +9,16 @@
  * `state` (which tab is open) and a `navigation` object.
  * We draw the tabs ourselves so they look exactly like the design.
  *
- * Special case: "Simulation" is not a normal tab. Tapping it opens
- * the full-screen "New simulation" flow (step 1, Video).
+ * Special case: "Simulation" is not a normal tab. Tapping it starts
+ * an empty draft and opens the full-screen "New simulation" flow
+ * (step 1, Video).
  */
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { House, Map, Navigation, Folder } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../context/ThemeContext';
+import { useSimulation } from '../context/SimulationContext';
 import { fonts } from '../styles/fonts';
 
 // Which icon and label to show for each tab (by route name)
@@ -30,6 +32,7 @@ const TAB_INFO = {
 export default function BottomTabBar({ state, navigation }) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const { startNew } = useSimulation();
 
   /**
    * onTabPress(route, isFocused)
@@ -37,7 +40,8 @@ export default function BottomTabBar({ state, navigation }) {
    */
   function onTabPress(route, isFocused) {
     if (route.name === 'Simulation') {
-      // Open the New simulation flow instead of a tab screen
+      // Open the New simulation flow (empty) instead of a tab screen
+      startNew();
       navigation.navigate('NewSimVideo');
       return;
     }

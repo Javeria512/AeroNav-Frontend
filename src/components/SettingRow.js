@@ -25,10 +25,7 @@ export default function SettingRow({ label, value, onPress, isLast = false }) {
       onPress={onPress}
       style={[
         styles.row,
-        !isLast && {
-          borderBottomWidth: 1,
-          borderBottomColor: colors.divider,
-        },
+        !isLast && [styles.rowLine, { borderBottomColor: colors.divider }],
       ]}
     >
       <Text style={[styles.label, { color: colors.text }]}>{label}</Text>
@@ -41,6 +38,9 @@ export default function SettingRow({ label, value, onPress, isLast = false }) {
 }
 
 const styles = StyleSheet.create({
+  rowLine: {
+    borderBottomWidth: 1,
+  },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

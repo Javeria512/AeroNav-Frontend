@@ -8,6 +8,10 @@
  *   value, onChangeText → the text and the function that updates it
  *   placeholder         → grey hint text
  *   autoFocus           → open the keyboard straight away
+ *   onSubmit            → optional: called when the keyboard's
+ *                         "search" key is pressed
+ *   onMap               → true when the box sits on the satellite map
+ *                         (dark chip): the text is then always light
  *   style               → extra styles for the outer box
  */
 import React from 'react';
@@ -22,9 +26,13 @@ export default function SearchBar({
   onChangeText,
   placeholder,
   autoFocus = false,
+  onSubmit,
+  onMap = false,
   style,
 }) {
   const { colors } = useTheme();
+  const textColor = onMap ? '#FFFFFF' : colors.text;
+  const hintColor = onMap ? 'rgba(255,255,255,0.6)' : colors.textSecondary;
 
   return (
     <View
@@ -34,14 +42,16 @@ export default function SearchBar({
         style,
       ]}
     >
-      <Search size={16} color={colors.textSecondary} />
+      <Search size={16} color={hintColor} />
       <TextInput
         value={value}
         onChangeText={onChangeText}
         placeholder={placeholder}
-        placeholderTextColor={colors.textSecondary}
+        placeholderTextColor={hintColor}
         autoFocus={autoFocus}
-        style={[styles.input, { color: colors.text }]}
+        returnKeyType="search"
+        onSubmitEditing={onSubmit}
+        style={[styles.input, { color: textColor }]}
       />
     </View>
   );

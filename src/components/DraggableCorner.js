@@ -12,19 +12,22 @@
  *   x, y     → where the center of the handle should be (in points)
  *   onStart  → called once when the finger touches the handle
  *   onMove   → called with (dx, dy) while the finger moves
+ *   onEnd    → optional: called when the finger is lifted
  */
 import React, { useRef } from 'react';
 import { View, PanResponder, StyleSheet } from 'react-native';
 
 const SIZE = 26;
 
-export default function DraggableCorner({ x, y, onStart, onMove }) {
+export default function DraggableCorner({ x, y, onStart, onMove, onEnd }) {
   // We keep the latest callbacks in refs, because the PanResponder
   // below is created only once and must always call the newest ones.
   const onStartRef = useRef(onStart);
   const onMoveRef = useRef(onMove);
+  const onEndRef = useRef(onEnd);
   onStartRef.current = onStart;
   onMoveRef.current = onMove;
+  onEndRef.current = onEnd;
 
   // Create the PanResponder only once (useRef keeps the same object)
   const panResponder = useRef(
@@ -36,6 +39,8 @@ export default function DraggableCorner({ x, y, onStart, onMove }) {
       onPanResponderGrant: () => onStartRef.current(), // finger down
       onPanResponderMove: (event, gesture) =>
         onMoveRef.current(gesture.dx, gesture.dy), // finger moving
+      onPanResponderRelease: () => onEndRef.current && onEndRef.current(),
+      onPanResponderTerminate: () => onEndRef.current && onEndRef.current(),
     }),
   ).current;
 

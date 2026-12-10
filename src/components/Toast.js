@@ -61,8 +61,10 @@ export function useToast() {
 /**
  * <Toast toast={toast} bottom={90} />
  * Draws the message if `toast` is not null.
+ * inline = true → drawn in the normal layout instead of floating
+ *                 (used by BottomSheet, see there why).
  */
-export default function Toast({ toast, bottom = 90 }) {
+export default function Toast({ toast, bottom = 90, inline = false }) {
   const { colors } = useTheme();
 
   if (!toast) {
@@ -70,7 +72,10 @@ export default function Toast({ toast, bottom = 90 }) {
   }
 
   return (
-    <View pointerEvents="box-none" style={[styles.wrapper, { bottom }]}>
+    <View
+      pointerEvents="box-none"
+      style={inline ? styles.inline : [styles.wrapper, { bottom }]}
+    >
       <View
         style={[
           styles.box,
@@ -104,6 +109,11 @@ const styles = StyleSheet.create({
     left: 12,
     right: 12,
     alignItems: 'center',
+  },
+  inline: {
+    alignItems: 'center',
+    marginHorizontal: 12,
+    marginBottom: 10,
   },
   box: {
     flexDirection: 'row',

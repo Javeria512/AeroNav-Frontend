@@ -1,13 +1,17 @@
 /**
  * SelectAreaScreen.js
  * ---------------------------------------------------------------
- * Lets the user choose a rectangle on the satellite map and download
- * it to the workstation as a new offline map.
+ * Lets the user choose a rectangle on the live satellite map and have
+ * the workstation download it as a new offline map.
  *
+ *  - Drag the map with one finger to move it, + / – to zoom.
+ *  - Search a place (OpenStreetMap search on the workstation).
  *  - Drag the 4 white corners to change the area.
  *  - Choose the resolution (0.3 / 0.5 / 1 m/px).
- *  - AREA, TILES and SIZE update automatically.
- *  - "Download map" opens a sheet with the download progress.
+ *  - AREA, TILES and SIZE come from the workstation (POST /api/maps/estimate),
+ *    so they are exactly what the download will make.
+ *  - "Download map" starts the download on the Lab PC
+ *    (POST /api/maps/download) and shows its live progress.
  *
  * Opened from: Maps → "+" → "Select an area on the map instead",
  *              or Maps → a map → "Download a new area".
@@ -23,80 +27,111 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ChevronLeft, Download } from 'lucide-react-native';
+import { ChevronLeft, Download, Plus, Minus } from 'lucide-react-native';
 import { useTheme } from '../context/ThemeContext';
+import { useData } from '../context/DataContext';
 import { fonts } from '../styles/fonts';
 import { RADIUS, SCREEN_PADDING, scale } from '../styles/layout';
-import SatelliteView from '../components/SatelliteView';
+import SlippyMap, { viewOrigin } from '../components/SlippyMap';
 import SearchBar from '../components/SearchBar';
 import TextField from '../components/TextField';
 import SegmentedControl from '../components/SegmentedControl';
 import AppButton from '../components/AppButton';
 import BottomSheet from '../components/BottomSheet';
+import SheetOption from '../components/SheetOption';
 import DraggableCorner from '../components/DraggableCorner';
+import ProgressBar from '../components/ProgressBar';
 import Toast, { useToast } from '../components/Toast';
+import * as aeronav from '../api/aeronav';
+import { worldToLatLng, distanceInMeters } from '../utils/geo';
+import { withCommas } from '../utils/format';
 
-// Tiles needed for 1 km² at each resolution (taken from the design:
-// 2.6 km² = 2,300 tiles at 0.5 m/px and 6,440 tiles at 0.3 m/px)
-const TILES_PER_KM2 = {
-  0.3: 2477,
-  0.5: 885,
-  1: 221,
-};
-const MB_PER_TILE = 410 / 2300; // 2,300 tiles = 410 MB
-
-// Size of the starting selection in kilometres (from the design)
-const START_WIDTH_KM = 1.82;
-const START_HEIGHT_KM = 1.43;
 const SMALLEST_BOX = 60; // the box cannot be smaller than 60 points
+const MIN_ZOOM = 3;
+const MAX_ZOOM = 18;
+// Same area limits as the workstation (backend/app/config.py). The size
+// estimate does not check them, so the screen warns before downloading.
+const MIN_AREA_KM2 = 0.1;
+const MAX_AREA_KM2 = 25;
+// Where the map starts when there are no maps yet (Islamabad)
+const FALLBACK_CENTER = { lat: 33.7215, lng: 73.0565 };
+
+/** Keeps a number between min and max. */
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
+}
+
+/**
+ * zoomForBounds(bbox, width)
+ * A zoom level at which a place's bounding box fits the screen width.
+ */
+function zoomForBounds(bbox, width) {
+  const lngSpan = Math.max(0.001, Math.abs(bbox.east - bbox.west));
+  // At zoom z the world (360°) is 256 * 2^z points wide
+  const zoom = Math.floor(Math.log2((width * 360) / (256 * lngSpan)));
+  return clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+}
 
 export default function SelectAreaScreen({ navigation }) {
   const { colors } = useTheme();
+  const { maps, findMap, refresh } = useData();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const { toast, showToast } = useToast();
 
-  const [searchText, setSearchText] = useState('F-7 Markaz, Islamabad');
-  const [mapName, setMapName] = useState('Islamabad F-7 north');
+  // Start over the newest map (or Islamabad when there is none)
+  const [center, setCenter] = useState(() => {
+    const withArea = maps.find(m => m.geo);
+    if (withArea) {
+      return {
+        lat: (withArea.geo.north + withArea.geo.south) / 2,
+        lng: (withArea.geo.west + withArea.geo.east) / 2,
+      };
+    }
+    return FALLBACK_CENTER;
+  });
+  const [zoom, setZoom] = useState(15);
+  const [mapSize, setMapSize] = useState({ width: 0, height: 0 });
+
+  const [searchText, setSearchText] = useState('');
+  const [searchResults, setSearchResults] = useState([]);
+  const [mapName, setMapName] = useState('');
   const [resolution, setResolution] = useState('0.5');
 
   // The selection box in points: { left, top, right, bottom }
   const [box, setBox] = useState(null);
   const boxAtDragStart = useRef(null); // the box when a drag began
-  const kmPerPoint = useRef(0); // how many km one point on screen is
-  const mapSize = useRef({ width: 0, height: 0 }); // size of the map area
+  const [dragging, setDragging] = useState(false);
 
-  // Download sheet
+  // Numbers from the workstation for the current selection
+  const [estimate, setEstimate] = useState(null);
+  const [estimateError, setEstimateError] = useState('');
+
+  // The map being downloaded (its id) → the sheet shows its progress
+  const [downloadId, setDownloadId] = useState(null);
   const [showDownload, setShowDownload] = useState(false);
-  const [downloadPercent, setDownloadPercent] = useState(0);
+  const [starting, setStarting] = useState(false);
+  const downloadMap = downloadId ? findMap(downloadId) : null;
 
   const mapHeight = Math.max(260, windowHeight * 0.47);
 
   /**
-   * onMapLayout(event)
-   * Runs when the map area gets its size. We use it to place the
-   * starting selection box in the middle of the map.
+   * onMapSize(size)
+   * Runs when the map area gets its size. Places the starting
+   * selection box in the middle of the map.
    */
-  function onMapLayout(event) {
-    const { width, height } = event.nativeEvent.layout;
-    mapSize.current = { width, height };
+  function onMapSize(size) {
+    setMapSize(size);
     if (box === null) {
-      // The box keeps the design's shape (1.82 km wide × 1.43 km tall)
-      // whatever the phone size is.
-      const boxWidth = width * 0.66;
-      const boxHeight = Math.min(
-        (boxWidth * START_HEIGHT_KM) / START_WIDTH_KM,
-        height * 0.6,
-      );
-      const boxTop = height * 0.3;
-      const startBox = {
-        left: (width - boxWidth) / 2,
-        right: (width + boxWidth) / 2,
+      const boxWidth = size.width * 0.66;
+      const boxHeight = Math.min(boxWidth * 0.78, size.height * 0.55);
+      const boxTop = (size.height - boxHeight) / 2 + 20;
+      setBox({
+        left: (size.width - boxWidth) / 2,
+        right: (size.width + boxWidth) / 2,
         top: boxTop,
         bottom: boxTop + boxHeight,
-      };
-      kmPerPoint.current = START_WIDTH_KM / (startBox.right - startBox.left);
-      setBox(startBox);
+      });
     }
   }
 
@@ -108,43 +143,99 @@ export default function SelectAreaScreen({ navigation }) {
    */
   function moveCorner(corner, dx, dy) {
     const start = boxAtDragStart.current;
-    const maxX = mapSize.current.width;
-    const maxY = mapSize.current.height;
     const newBox = { ...start };
-
-    // Left or right side
     if (corner === 'topLeft' || corner === 'bottomLeft') {
       newBox.left = clamp(start.left + dx, 0, start.right - SMALLEST_BOX);
     } else {
-      newBox.right = clamp(start.right + dx, start.left + SMALLEST_BOX, maxX);
+      newBox.right = clamp(
+        start.right + dx,
+        start.left + SMALLEST_BOX,
+        mapSize.width,
+      );
     }
-    // Top or bottom side
     if (corner === 'topLeft' || corner === 'topRight') {
       newBox.top = clamp(start.top + dy, 0, start.bottom - SMALLEST_BOX);
     } else {
-      newBox.bottom = clamp(start.bottom + dy, start.top + SMALLEST_BOX, maxY);
+      newBox.bottom = clamp(
+        start.bottom + dy,
+        start.top + SMALLEST_BOX,
+        mapSize.height,
+      );
     }
     setBox(newBox);
   }
 
-  /**
-   * clamp(value, min, max)
-   * Keeps a number between min and max.
-   */
-  function clamp(value, min, max) {
-    return Math.min(Math.max(value, min), max);
-  }
-
-  // ---- Numbers shown under the map (calculated from the box) ----
+  // ---- The selected area in latitude / longitude ----
+  let bounds = null;
   let widthKm = 0;
   let heightKm = 0;
-  if (box) {
-    widthKm = (box.right - box.left) * kmPerPoint.current;
-    heightKm = (box.bottom - box.top) * kmPerPoint.current;
+  if (box && mapSize.width > 0) {
+    const origin = viewOrigin(center, zoom, mapSize.width, mapSize.height);
+    const topLeft = worldToLatLng(
+      origin.x + box.left,
+      origin.y + box.top,
+      zoom,
+    );
+    const bottomRight = worldToLatLng(
+      origin.x + box.right,
+      origin.y + box.bottom,
+      zoom,
+    );
+    bounds = {
+      north: topLeft.lat,
+      south: bottomRight.lat,
+      west: topLeft.lng,
+      east: bottomRight.lng,
+    };
+    widthKm =
+      distanceInMeters(
+        { lat: bounds.north, lng: bounds.west },
+        { lat: bounds.north, lng: bounds.east },
+      ) / 1000;
+    heightKm =
+      distanceInMeters(
+        { lat: bounds.north, lng: bounds.west },
+        { lat: bounds.south, lng: bounds.west },
+      ) / 1000;
   }
-  const areaKm2 = widthKm * heightKm;
-  const tiles = Math.round((areaKm2 * TILES_PER_KM2[resolution]) / 10) * 10;
-  const sizeMb = Math.round(tiles * MB_PER_TILE);
+  // A text that changes whenever the area changes (for the effect below)
+  const boundsKey = bounds
+    ? [bounds.north, bounds.south, bounds.west, bounds.east]
+        .map(v => v.toFixed(5))
+        .join(',')
+    : '';
+
+  // Ask the workstation for AREA / TILES / SIZE, 0.4 s after the last change
+  useEffect(() => {
+    if (!boundsKey || dragging) {
+      return;
+    }
+    const [north, south, west, east] = boundsKey.split(',').map(Number);
+    const timer = setTimeout(async () => {
+      try {
+        const result = await aeronav.estimateMap({
+          name: 'estimate',
+          resolution: Number(resolution),
+          bounds: { north, south, west, east },
+        });
+        setEstimate(result);
+        setEstimateError('');
+      } catch (error) {
+        setEstimate(null);
+        setEstimateError(error.message);
+      }
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [boundsKey, resolution, dragging]);
+
+  // Go back to Maps when the download has finished
+  // (App.js shows "Map ready · <name>" on every screen)
+  useEffect(() => {
+    if (showDownload && downloadMap && downloadMap.status === 'ready') {
+      setShowDownload(false);
+      navigation.goBack();
+    }
+  }, [showDownload, downloadMap, navigation]);
 
   /**
    * onResolutionChange(value)
@@ -155,133 +246,226 @@ export default function SelectAreaScreen({ navigation }) {
     showToast('Resolution ' + value + ' m/px');
   }
 
-  function startDownload() {
-    setDownloadPercent(0);
-    setShowDownload(true);
+  function changeZoom(step) {
+    setZoom(z => clamp(z + step, MIN_ZOOM, MAX_ZOOM));
   }
 
-  // While the download sheet is open, increase the percentage every
-  // 0.3 seconds. When it reaches 100% we go back to the Maps screen.
-  useEffect(() => {
-    if (!showDownload) {
+  /**
+   * goToPlace(place)
+   * Moves the map to a search result.
+   */
+  function goToPlace(place) {
+    setSearchResults([]);
+    setCenter({ lat: place.lat, lng: place.lng });
+    if (place.bbox && mapSize.width > 0) {
+      setZoom(zoomForBounds(place.bbox, mapSize.width * 0.66));
+    }
+    if (!mapName) {
+      setMapName(place.label.split(',')[0]);
+    }
+  }
+
+  /** Searches the typed place (GET /api/geocode). */
+  async function search() {
+    const text = searchText.trim();
+    if (text.length < 2) {
+      showToast('Type at least two characters');
       return;
     }
-    if (downloadPercent >= 100) {
-      setShowDownload(false);
-      navigation.goBack();
+    try {
+      const results = await aeronav.searchPlace(text);
+      if (results.length === 0) {
+        showToast('No place found for “' + text + '”');
+      } else if (results.length === 1) {
+        goToPlace(results[0]);
+      } else {
+        setSearchResults(results);
+      }
+    } catch (error) {
+      showToast(error.message);
+    }
+  }
+
+  /** Starts the download on the workstation. */
+  async function startDownload() {
+    if (!mapName.trim()) {
+      showToast('Give the new map a name');
       return;
     }
-    const timer = setTimeout(() => {
-      setDownloadPercent(downloadPercent + 2);
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [showDownload, downloadPercent, navigation]);
+    if (areaProblem) {
+      showToast(areaProblem);
+      return;
+    }
+    setStarting(true);
+    try {
+      const record = await aeronav.downloadMap({
+        name: mapName.trim(),
+        resolution: Number(resolution),
+        bounds,
+      });
+      await refresh();
+      setDownloadId(record.id);
+      setShowDownload(true);
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      setStarting(false);
+    }
+  }
 
   /**
    * runInBackground()
-   * Closes the sheet and returns to Maps while the download continues.
+   * Closes the sheet and returns to Maps while the Lab PC keeps working.
    */
   function runInBackground() {
     setShowDownload(false);
     navigation.goBack();
   }
 
-  // Formats a number like 6440 as "6,440"
-  function withCommas(number) {
-    return number.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  // Corner drag helpers (the map must not scroll while a corner moves)
+  function cornerProps(corner, x, y) {
+    return {
+      x,
+      y,
+      onStart: () => {
+        boxAtDragStart.current = box;
+        setDragging(true);
+      },
+      onMove: (dx, dy) => moveCorner(corner, dx, dy),
+      onEnd: () => setDragging(false),
+    };
+  }
+
+  // Text of the download sheet
+  let downloadText = 'Starting…';
+  let downloadPercent = 0;
+  if (downloadMap) {
+    downloadPercent = downloadMap.progress || 0;
+    if (downloadMap.status === 'preparing') {
+      downloadText = downloadMap.stageLabel || 'Preparing';
+    } else if (downloadMap.status === 'ready') {
+      downloadPercent = 100;
+      downloadText = 'Map ready';
+    } else if (downloadMap.status === 'failed') {
+      downloadText = downloadMap.note || 'The download failed.';
+    }
+  }
+
+  // Area of the box and what is wrong with it (empty text = fine)
+  const areaKm2 = estimate ? estimate.areaKm2 : widthKm * heightKm;
+  let areaProblem = estimateError;
+  if (!areaProblem && areaKm2 < MIN_AREA_KM2) {
+    areaProblem =
+      'The area is too small (minimum ' + MIN_AREA_KM2 + ' km²). Zoom out.';
+  } else if (!areaProblem && areaKm2 > MAX_AREA_KM2) {
+    areaProblem =
+      'The area is too large (maximum ' +
+      MAX_AREA_KM2 +
+      ' km²). Zoom in or drag the corners.';
   }
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
-      <ScrollView keyboardShouldPersistTaps="handled">
+      <ScrollView keyboardShouldPersistTaps="handled" scrollEnabled={!dragging}>
         {/* ---------- Satellite map with the selection box ---------- */}
-        <SatelliteView
-          zoom={1.7}
-          offsetX={0.33}
-          offsetY={0.12}
-          dim={0.25}
-          style={{ height: mapHeight }}
+        <SlippyMap
+          center={center}
+          zoom={zoom}
+          height={mapHeight}
+          onChangeCenter={setCenter}
+          onLayoutSize={onMapSize}
+          onDragChange={setDragging}
         >
-          <View style={StyleSheet.absoluteFill} onLayout={onMapLayout}>
-            {box ? (
-              <>
-                {/* The white rectangle */}
-                <View
-                  pointerEvents="none"
-                  style={[
-                    styles.box,
-                    {
-                      left: box.left,
-                      top: box.top,
-                      width: box.right - box.left,
-                      height: box.bottom - box.top,
-                    },
-                  ]}
-                />
-                {/* Size label above the middle of the box */}
-                <View
-                  pointerEvents="none"
-                  style={[
-                    styles.sizeLabel,
-                    {
-                      top: box.top + 14,
-                      left: (box.left + box.right) / 2 - 60,
-                    },
-                  ]}
-                >
-                  <Text style={styles.sizeLabelText}>
-                    {widthKm.toFixed(2)} × {heightKm.toFixed(2)} km
-                  </Text>
-                </View>
-
-                {/* The 4 corners the user can drag */}
-                <DraggableCorner
-                  x={box.left}
-                  y={box.top}
-                  onStart={() => (boxAtDragStart.current = box)}
-                  onMove={(dx, dy) => moveCorner('topLeft', dx, dy)}
-                />
-                <DraggableCorner
-                  x={box.right}
-                  y={box.top}
-                  onStart={() => (boxAtDragStart.current = box)}
-                  onMove={(dx, dy) => moveCorner('topRight', dx, dy)}
-                />
-                <DraggableCorner
-                  x={box.left}
-                  y={box.bottom}
-                  onStart={() => (boxAtDragStart.current = box)}
-                  onMove={(dx, dy) => moveCorner('bottomLeft', dx, dy)}
-                />
-                <DraggableCorner
-                  x={box.right}
-                  y={box.bottom}
-                  onStart={() => (boxAtDragStart.current = box)}
-                  onMove={(dx, dy) => moveCorner('bottomRight', dx, dy)}
-                />
-              </>
-            ) : null}
-          </View>
+          {box ? (
+            <>
+              {/* The white rectangle */}
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.box,
+                  {
+                    left: box.left,
+                    top: box.top,
+                    width: box.right - box.left,
+                    height: box.bottom - box.top,
+                  },
+                ]}
+              />
+              {/* Size label inside the top of the box */}
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.sizeLabel,
+                  {
+                    top: box.top + 14,
+                    left: (box.left + box.right) / 2 - 60,
+                  },
+                ]}
+              >
+                <Text style={styles.sizeLabelText}>
+                  {widthKm.toFixed(2)} × {heightKm.toFixed(2)} km
+                </Text>
+              </View>
+              {/* The 4 corners the user can drag */}
+              <DraggableCorner {...cornerProps('topLeft', box.left, box.top)} />
+              <DraggableCorner
+                {...cornerProps('topRight', box.right, box.top)}
+              />
+              <DraggableCorner
+                {...cornerProps('bottomLeft', box.left, box.bottom)}
+              />
+              <DraggableCorner
+                {...cornerProps('bottomRight', box.right, box.bottom)}
+              />
+            </>
+          ) : null}
 
           {/* Back button + search box on top of the map */}
           <View style={[styles.topBar, { top: insets.top + 8 }]}>
             <TouchableOpacity
               onPress={() => navigation.goBack()}
               style={[styles.backButton, { backgroundColor: colors.mapChip }]}
+              accessibilityLabel="Back"
             >
               <ChevronLeft size={20} color="#FFFFFF" />
             </TouchableOpacity>
             <SearchBar
               value={searchText}
               onChangeText={setSearchText}
+              onSubmit={search}
               placeholder="Search a place"
+              onMap={true}
               style={[
                 styles.search,
-                { backgroundColor: colors.mapChip, borderColor: 'transparent' },
+                styles.noBorder,
+                { backgroundColor: colors.mapChip },
               ]}
             />
           </View>
-        </SatelliteView>
+
+          {/* Zoom buttons */}
+          <View style={styles.zoomButtons}>
+            <TouchableOpacity
+              onPress={() => changeZoom(1)}
+              style={[styles.zoomButton, { backgroundColor: colors.mapChip }]}
+              accessibilityLabel="Zoom in"
+            >
+              <Plus size={18} color="#FFFFFF" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => changeZoom(-1)}
+              style={[
+                styles.zoomButton,
+                styles.zoomGap,
+                { backgroundColor: colors.mapChip },
+              ]}
+              accessibilityLabel="Zoom out"
+            >
+              <Minus size={18} color="#FFFFFF" />
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.credit}>Imagery © Esri, Maxar</Text>
+        </SlippyMap>
 
         {/* ---------- Form under the map ---------- */}
         <View style={styles.panel}>
@@ -290,14 +474,18 @@ export default function SelectAreaScreen({ navigation }) {
               New map
             </Text>
             <Text style={[styles.hint, { color: colors.textSecondary }]}>
-              Drag the corners to adjust
+              Drag the map or the corners
             </Text>
           </View>
 
           <Text style={[styles.label, { color: colors.textMuted }]}>
             MAP NAME
           </Text>
-          <TextField value={mapName} onChangeText={setMapName} />
+          <TextField
+            value={mapName}
+            onChangeText={setMapName}
+            placeholder="e.g. Islamabad F-7 north"
+          />
 
           <View style={styles.gap}>
             <SegmentedControl
@@ -311,7 +499,7 @@ export default function SelectAreaScreen({ navigation }) {
             />
           </View>
 
-          {/* AREA / TILES / SIZE */}
+          {/* AREA / TILES / SIZE (from the workstation) */}
           <View
             style={[
               styles.statsCard,
@@ -326,7 +514,7 @@ export default function SelectAreaScreen({ navigation }) {
               </Text>
               <View style={styles.valueRow}>
                 <Text style={[styles.statValue, { color: colors.text }]}>
-                  {areaKm2.toFixed(1)}
+                  {areaKm2.toFixed(areaKm2 < 1 ? 2 : 1)}
                 </Text>
                 <Text style={[styles.unit, { color: colors.textSecondary }]}>
                   km²
@@ -340,7 +528,7 @@ export default function SelectAreaScreen({ navigation }) {
                 TILES
               </Text>
               <Text style={[styles.statValue, { color: colors.text }]}>
-                {withCommas(tiles)}
+                {estimate ? withCommas(estimate.mapTiles) : '—'}
               </Text>
             </View>
             <View style={styles.statCellLast}>
@@ -349,7 +537,7 @@ export default function SelectAreaScreen({ navigation }) {
               </Text>
               <View style={styles.valueRow}>
                 <Text style={[styles.statValue, { color: colors.text }]}>
-                  {sizeMb}
+                  {estimate ? Math.max(1, Math.round(estimate.sizeMb)) : '—'}
                 </Text>
                 <Text style={[styles.unit, { color: colors.textSecondary }]}>
                   MB
@@ -357,9 +545,14 @@ export default function SelectAreaScreen({ navigation }) {
               </View>
             </View>
           </View>
+          {areaProblem ? (
+            <Text style={[styles.error, { color: colors.failRed }]}>
+              {areaProblem}
+            </Text>
+          ) : null}
 
           <AppButton
-            title="Download map"
+            title={starting ? 'Starting…' : 'Download map'}
             Icon={Download}
             onPress={startDownload}
             style={styles.downloadButton}
@@ -371,28 +564,45 @@ export default function SelectAreaScreen({ navigation }) {
         </View>
       </ScrollView>
 
+      {/* ---------- Search results ---------- */}
+      <BottomSheet
+        toast={toast}
+        visible={searchResults.length > 0}
+        title="Choose a place"
+        onClose={() => setSearchResults([])}
+      >
+        {searchResults.map(place => (
+          <SheetOption
+            key={place.label + place.lat}
+            label={place.label}
+            onPress={() => goToPlace(place)}
+          />
+        ))}
+      </BottomSheet>
+
       {/* ---------- Download progress sheet ---------- */}
       <BottomSheet
+        toast={toast}
         visible={showDownload}
         title="Downloading map"
-        onClose={() => setShowDownload(false)}
+        onClose={runInBackground}
       >
         <View style={styles.rowBetween}>
-          <Text style={[styles.monoText, { color: colors.textSecondary }]}>
-            Downloading tiles
-          </Text>
-          <Text style={[styles.monoText, { color: colors.textSecondary }]}>
-            {downloadPercent}%
-          </Text>
-        </View>
-        <View style={[styles.track, { backgroundColor: colors.progressTrack }]}>
-          <View
+          <Text
+            numberOfLines={2}
             style={[
-              styles.fill,
-              { width: downloadPercent + '%', backgroundColor: colors.red },
+              styles.monoText,
+              styles.flex,
+              { color: colors.textSecondary },
             ]}
-          />
+          >
+            {downloadText}
+          </Text>
+          <Text style={[styles.monoText, { color: colors.textSecondary }]}>
+            {Math.round(downloadPercent)}%
+          </Text>
         </View>
+        <ProgressBar value={downloadPercent / 100} color={colors.red} />
         <View style={styles.sheetButtons}>
           <AppButton
             title="Run in background"
@@ -409,7 +619,13 @@ export default function SelectAreaScreen({ navigation }) {
 }
 
 const styles = StyleSheet.create({
+  noBorder: {
+    borderColor: 'transparent',
+  },
   screen: {
+    flex: 1,
+  },
+  flex: {
     flex: 1,
   },
   box: {
@@ -448,6 +664,29 @@ const styles = StyleSheet.create({
   },
   search: {
     flex: 1,
+  },
+  zoomButtons: {
+    position: 'absolute',
+    right: 12,
+    bottom: 26,
+  },
+  zoomButton: {
+    width: 38,
+    height: 38,
+    borderRadius: RADIUS,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  zoomGap: {
+    marginTop: 8,
+  },
+  credit: {
+    position: 'absolute',
+    left: 8,
+    bottom: 4,
+    color: 'rgba(255,255,255,0.75)',
+    fontFamily: fonts.regular,
+    fontSize: 9.5,
   },
   panel: {
     paddingHorizontal: SCREEN_PADDING,
@@ -507,6 +746,11 @@ const styles = StyleSheet.create({
     marginLeft: 4,
     marginBottom: 4,
   },
+  error: {
+    fontFamily: fonts.regular,
+    fontSize: 12.5,
+    marginTop: 8,
+  },
   downloadButton: {
     marginTop: 24,
   },
@@ -519,15 +763,6 @@ const styles = StyleSheet.create({
   monoText: {
     fontFamily: fonts.mono,
     fontSize: 12,
-  },
-  track: {
-    height: 4,
-    borderRadius: 2,
-    marginTop: 8,
-    overflow: 'hidden',
-  },
-  fill: {
-    height: 4,
   },
   sheetButtons: {
     flexDirection: 'row',

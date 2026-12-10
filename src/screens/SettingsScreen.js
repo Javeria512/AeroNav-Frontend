@@ -1,14 +1,21 @@
 /**
  * SettingsScreen.js
  * ---------------------------------------------------------------
- * Navigation rules, position checks, appearance and notifications.
- * Opened from the sun icon on the Home screen.
+ * Workstation address, navigation rules, localization settings,
+ * appearance and notifications. Opened from the sun icon on Home.
  *
+ *  - WORKSTATION: tap the Lab PC card to change its address
+ *    (for example http://10.0.2.2:8000 on the Android emulator or
+ *    http://192.168.1.20:8000 on a phone in the same Wi-Fi).
  *  - Number settings (Checkpoint radius, ...) open a sheet with
  *    "–" and "+" buttons, then Cancel / Save.
- *  - Matching mode and Coordinates open a sheet with options.
- *  - Appearance (Dark / Light / System) changes the theme of the
- *    WHOLE app through the ThemeContext.
+ *  - Choice settings (Check position every, Matching mode,
+ *    Coordinates) open a sheet with options.
+ *  - These settings live on the workstation (GET / PUT /api/settings)
+ *    and are used by every NEW run. "Reset to defaults" restores the
+ *    factory values (GET /api/settings/defaults).
+ *  - Appearance (Dark / Light / System) and the notification switch
+ *    are stored on the phone.
  *
  * Back arrow → returns to the previous screen (Home).
  */
@@ -19,11 +26,15 @@ import {
   ScrollView,
   TouchableOpacity,
   Switch,
+  ActivityIndicator,
+  Alert,
   StyleSheet,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { ChevronLeft, Cpu, Minus, Plus } from 'lucide-react-native';
 import { useTheme } from '../context/ThemeContext';
+import { useData } from '../context/DataContext';
+import * as aeronav from '../api/aeronav';
 import { fonts } from '../styles/fonts';
 import { RADIUS, SCREEN_PADDING } from '../styles/layout';
 import ScreenHeader from '../components/ScreenHeader';
@@ -33,114 +44,236 @@ import StatusBadge from '../components/StatusBadge';
 import SegmentedControl from '../components/SegmentedControl';
 import BottomSheet from '../components/BottomSheet';
 import SheetOption from '../components/SheetOption';
+import TextField from '../components/TextField';
 import AppButton from '../components/AppButton';
 import Toast, { useToast } from '../components/Toast';
 
 /**
  * The number settings. Each one knows:
- *   label  → name shown in the list
- *   step   → how much "–" / "+" changes it
- *   min    → smallest allowed value
- *   format → turns the number into text ("20 m", "±15°")
+ *   label     → name shown in the list
+ *   step      → how much "–" / "+" changes it
+ *   min / max → allowed values (the workstation checks the same ones)
+ *   format    → turns the number into text ("20 m", "±15°")
  */
 const NUMBER_SETTINGS = {
   checkpointRadius: {
     label: 'Checkpoint radius',
     step: 5,
-    min: 5,
+    min: 1,
+    max: 200,
     format: v => v + ' m',
   },
   destinationRadius: {
     label: 'Destination radius',
     step: 5,
-    min: 5,
+    min: 1,
+    max: 200,
     format: v => v + ' m',
   },
-  offRouteAfter: {
+  offRouteDistance: {
     label: 'Off route after',
     step: 5,
-    min: 5,
-    format: v => v + ' m · 3 s',
+    min: 1,
+    max: 500,
+    format: v => v + ' m',
+  },
+  offRouteTime: {
+    label: 'Off route for at least',
+    step: 1,
+    min: 0,
+    max: 60,
+    format: v => v + ' s',
   },
   forwardTolerance: {
     label: 'Forward tolerance',
     step: 5,
-    min: 5,
+    min: 1,
+    max: 90,
     format: v => '±' + v + '°',
   },
   cueHoldTime: {
     label: 'Cue hold time',
     step: 0.5,
-    min: 0.5,
-    format: v => v.toFixed(1) + ' s',
+    min: 0,
+    max: 10,
+    format: v => Number(v).toFixed(1) + ' s',
   },
-  checkEvery: {
-    label: 'Check position every',
-    step: 1,
-    min: 1,
-    format: v => v + ' frames',
-  },
-  minMatchingPoints: {
+  minimumInliers: {
     label: 'Minimum matching points',
     step: 5,
-    min: 5,
+    min: 4,
+    max: 500,
     format: v => String(v),
+  },
+  searchRadius: {
+    label: 'Search radius',
+    step: 50,
+    min: 10,
+    max: 5000,
+    format: v => v + ' m',
+  },
+  mapTilesCompared: {
+    label: 'Map tiles compared',
+    step: 1,
+    min: 1,
+    max: 50,
+    format: v => String(v),
+  },
+  keypointsPerFrame: {
+    label: 'Keypoints per frame',
+    step: 256,
+    min: 256,
+    max: 8192,
+    format: v => String(v),
+  },
+  framesPerSecond: {
+    label: 'Frames analysed per second',
+    step: 0.5,
+    min: 0.5,
+    max: 30,
+    format: v => v + ' fps',
   },
 };
 
-// The choice settings and their options
+// The choice settings and their options ({ value, label })
 const CHOICE_SETTINGS = {
-  matchingMode: { label: 'Matching mode', options: ['Accurate', 'Fast'] },
-  coordinates: { label: 'Coordinates', options: ['Decimal', 'UTM 43N'] },
+  mapFixEvery: {
+    label: 'Check position every',
+    options: [
+      { value: 1, label: '1 frame' },
+      { value: 5, label: '5 frames' },
+      { value: 10, label: '10 frames' },
+    ],
+  },
+  matcher: {
+    label: 'Matching mode',
+    options: [
+      { value: 'SuperPoint', label: 'SuperPoint · accurate' },
+      { value: 'SIFT', label: 'SIFT · classic' },
+    ],
+  },
+  coordinates: {
+    label: 'Coordinates',
+    options: [
+      { value: 'Decimal', label: 'Decimal' },
+      { value: 'UTM 43N', label: 'UTM 43N' },
+    ],
+  },
 };
+
+/** The label of the chosen option ("5 frames"). */
+function choiceLabel(key, value) {
+  const option = CHOICE_SETTINGS[key].options.find(o => o.value === value);
+  return option ? option.label : String(value);
+}
+
+/** Keeps a number between min and max and removes float noise (0.30000004). */
+function cleanNumber(value, setting) {
+  const limited = Math.min(Math.max(value, setting.min), setting.max);
+  return Math.round(limited * 100) / 100;
+}
 
 export default function SettingsScreen({ navigation }) {
   const { colors, appearance, setAppearance } = useTheme();
+  const {
+    settings,
+    saveSettings,
+    connection,
+    connectionError,
+    address,
+    changeAddress,
+    health,
+    notifyWhenDone,
+    changeNotifyWhenDone,
+  } = useData();
   const { toast, showToast } = useToast();
 
-  // All setting values in one object (starting values from the design)
-  const [values, setValues] = useState({
-    checkpointRadius: 20,
-    destinationRadius: 20,
-    offRouteAfter: 30,
-    forwardTolerance: 15,
-    cueHoldTime: 1.0,
-    checkEvery: 5,
-    minMatchingPoints: 30,
-    matchingMode: 'Accurate',
-    coordinates: 'Decimal',
-  });
-  const [notifyFinished, setNotifyFinished] = useState(true);
-
-  // Which setting is being edited in a sheet (null = no sheet open)
+  // Which sheet is open: null | 'address' | a setting key
   const [editingKey, setEditingKey] = useState(null);
   // The value shown in the stepper while editing (not saved yet)
   const [draftValue, setDraftValue] = useState(0);
+  const [addressText, setAddressText] = useState('');
+  const [busy, setBusy] = useState(false);
 
   /**
    * openNumberSheet(key)
    * Opens the "–  value  +" sheet for a number setting.
    */
   function openNumberSheet(key) {
-    setDraftValue(values[key]);
+    setDraftValue(settings[key]);
     setEditingKey(key);
   }
 
   function changeDraft(direction) {
     const setting = NUMBER_SETTINGS[editingKey];
-    const newValue = draftValue + direction * setting.step;
-    if (newValue >= setting.min) {
-      setDraftValue(newValue);
-    }
+    setDraftValue(cleanNumber(draftValue + direction * setting.step, setting));
   }
 
   /**
    * saveValue(key, value)
-   * Stores the new value and closes the sheet.
+   * Sends ALL settings with the new value to the workstation
+   * (fields that are not sent would go back to their defaults).
    */
-  function saveValue(key, value) {
-    setValues({ ...values, [key]: value });
+  async function saveValue(key, value) {
+    setBusy(true);
+    try {
+      await saveSettings({ ...settings, [key]: value });
+      setEditingKey(null);
+      showToast('Saved · used by new runs');
+    } catch (error) {
+      // 422: the workstation says which field is wrong
+      const errors =
+        error.data && error.data.detail && error.data.detail.errors;
+      showToast(errors && errors[key] ? errors[key] : error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Asks, then restores the factory settings. */
+  function confirmReset() {
+    Alert.alert(
+      'Reset to defaults?',
+      'Navigation rules and localization settings go back to the factory values.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Reset',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              const defaults = await aeronav.getDefaultSettings();
+              await saveSettings(defaults);
+              showToast('Settings reset to defaults');
+            } catch (error) {
+              showToast(error.message);
+            }
+          },
+        },
+      ],
+    );
+  }
+
+  // ---------- Workstation address ----------
+
+  function openAddressSheet() {
+    setAddressText(address);
+    setEditingKey('address');
+  }
+
+  /** Saves the new address and checks it at once. */
+  async function saveAddress() {
+    if (!addressText.trim()) {
+      showToast('Enter the address of the Lab PC.');
+      return;
+    }
+    setBusy(true);
+    const ok = await changeAddress(addressText);
+    setBusy(false);
     setEditingKey(null);
+    showToast(
+      ok ? 'Connected to the Lab PC' : 'Saved, but the Lab PC does not answer',
+    );
   }
 
   /**
@@ -155,18 +288,30 @@ export default function SettingsScreen({ navigation }) {
 
   /**
    * renderNumberRows(keys)
-   * Draws a card with one SettingRow for each key.
+   * One SettingRow for each key.
    */
-  function renderNumberRows(keys) {
+  function renderNumberRows(keys, lastIsLast = true) {
     return keys.map((key, index) => (
       <SettingRow
         key={key}
         label={NUMBER_SETTINGS[key].label}
-        value={NUMBER_SETTINGS[key].format(values[key])}
+        value={NUMBER_SETTINGS[key].format(settings[key])}
         onPress={() => openNumberSheet(key)}
-        isLast={index === keys.length - 1}
+        isLast={lastIsLast && index === keys.length - 1}
       />
     ));
+  }
+
+  function renderChoiceRow(key, isLast) {
+    return (
+      <SettingRow
+        key={key}
+        label={CHOICE_SETTINGS[key].label}
+        value={choiceLabel(key, settings[key])}
+        onPress={() => setEditingKey(key)}
+        isLast={isLast}
+      />
+    );
   }
 
   const cardStyle = [
@@ -176,6 +321,28 @@ export default function SettingsScreen({ navigation }) {
 
   const isNumberSheet = editingKey !== null && NUMBER_SETTINGS[editingKey];
   const isChoiceSheet = editingKey !== null && CHOICE_SETTINGS[editingKey];
+
+  // Workstation status badge and the grey line under "Lab PC"
+  let badge = { status: 'progress', label: 'Connecting' };
+  let workstationSub = address;
+  if (connection === 'online') {
+    badge = { status: 'connected', label: 'Connected' };
+    if (health) {
+      workstationSub =
+        address +
+        ' · ' +
+        String(health.device || 'cpu').toUpperCase() +
+        ' · v' +
+        health.version;
+    }
+  } else if (connection === 'offline') {
+    badge = { status: 'failed', label: 'Offline' };
+    const problem = connectionError || 'not reachable';
+    // "Cannot reach ..." already names the address: don't repeat it
+    workstationSub = problem.includes(address)
+      ? problem
+      : address + ' · ' + problem;
+  }
 
   return (
     <SafeAreaView
@@ -190,7 +357,12 @@ export default function SettingsScreen({ navigation }) {
       <ScrollView contentContainerStyle={styles.content}>
         {/* ---------- WORKSTATION ---------- */}
         <SectionLabel text="WORKSTATION" />
-        <View style={[cardStyle, styles.workstation]}>
+        <TouchableOpacity
+          activeOpacity={0.7}
+          onPress={openAddressSheet}
+          style={[cardStyle, styles.workstation]}
+          accessibilityLabel="Change the Lab PC address"
+        >
           <View
             style={[
               styles.cpuBox,
@@ -208,36 +380,62 @@ export default function SettingsScreen({ navigation }) {
             </Text>
             <Text
               style={[styles.workstationSub, { color: colors.textSecondary }]}
+              numberOfLines={2}
             >
-              Paired · processing runs here
+              {workstationSub}
             </Text>
           </View>
-          <StatusBadge status="connected" label="Connected" />
-        </View>
+          <StatusBadge status={badge.status} label={badge.label} />
+        </TouchableOpacity>
 
-        {/* ---------- NAVIGATION RULES ---------- */}
-        <SectionLabel text="NAVIGATION RULES" style={styles.sectionGap} />
-        <View style={cardStyle}>
-          {renderNumberRows([
-            'checkpointRadius',
-            'destinationRadius',
-            'offRouteAfter',
-            'forwardTolerance',
-            'cueHoldTime',
-          ])}
-        </View>
+        {settings ? (
+          <>
+            {/* ---------- NAVIGATION RULES ---------- */}
+            <SectionLabel text="NAVIGATION RULES" style={styles.sectionGap} />
+            <View style={cardStyle}>
+              {renderNumberRows([
+                'checkpointRadius',
+                'destinationRadius',
+                'offRouteDistance',
+                'offRouteTime',
+                'forwardTolerance',
+                'cueHoldTime',
+              ])}
+            </View>
 
-        {/* ---------- LOCALIZATION ---------- */}
-        <SectionLabel text="LOCALIZATION" style={styles.sectionGap} />
-        <View style={cardStyle}>
-          {renderNumberRows(['checkEvery', 'minMatchingPoints'])}
-          <SettingRow
-            label="Matching mode"
-            value={values.matchingMode}
-            onPress={() => setEditingKey('matchingMode')}
-            isLast={true}
-          />
-        </View>
+            {/* ---------- LOCALIZATION ---------- */}
+            <SectionLabel text="LOCALIZATION" style={styles.sectionGap} />
+            <View style={cardStyle}>
+              {renderChoiceRow('mapFixEvery', false)}
+              {renderNumberRows(
+                [
+                  'minimumInliers',
+                  'framesPerSecond',
+                  'searchRadius',
+                  'mapTilesCompared',
+                  'keypointsPerFrame',
+                ],
+                false,
+              )}
+              {renderChoiceRow('matcher', true)}
+            </View>
+            <TouchableOpacity onPress={confirmReset} hitSlop={8}>
+              <Text style={[styles.reset, { color: colors.red }]}>
+                Reset to defaults
+              </Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <View style={[cardStyle, styles.waiting]}>
+            {connection === 'offline' ? (
+              <Text style={[styles.workstationSub, { color: colors.text }]}>
+                Settings are stored on the Lab PC. Connect to it to change them.
+              </Text>
+            ) : (
+              <ActivityIndicator color={colors.red} />
+            )}
+          </View>
+        )}
 
         {/* ---------- APPEARANCE ---------- */}
         <SectionLabel text="APPEARANCE" style={styles.sectionGap} />
@@ -250,14 +448,11 @@ export default function SettingsScreen({ navigation }) {
           selected={appearance}
           onChange={onAppearanceChange}
         />
-        <View style={[cardStyle, styles.smallGap]}>
-          <SettingRow
-            label="Coordinates"
-            value={values.coordinates}
-            onPress={() => setEditingKey('coordinates')}
-            isLast={true}
-          />
-        </View>
+        {settings ? (
+          <View style={[cardStyle, styles.smallGap]}>
+            {renderChoiceRow('coordinates', true)}
+          </View>
+        ) : null}
 
         {/* ---------- NOTIFICATIONS ---------- */}
         <SectionLabel text="NOTIFICATIONS" style={styles.sectionGap} />
@@ -269,12 +464,12 @@ export default function SettingsScreen({ navigation }) {
             <Text
               style={[styles.workstationSub, { color: colors.textSecondary }]}
             >
-              When a route is validated
+              Show a message when a run or a map is ready
             </Text>
           </View>
           <Switch
-            value={notifyFinished}
-            onValueChange={setNotifyFinished}
+            value={notifyWhenDone}
+            onValueChange={changeNotifyWhenDone}
             trackColor={{ false: colors.progressTrack, true: colors.red }}
             thumbColor="#FFFFFF"
           />
@@ -283,6 +478,7 @@ export default function SettingsScreen({ navigation }) {
 
       {/* ---------- Number sheet ( –  value  + ) ---------- */}
       <BottomSheet
+        toast={toast}
         visible={Boolean(isNumberSheet)}
         title={isNumberSheet ? NUMBER_SETTINGS[editingKey].label : ''}
         onClose={() => setEditingKey(null)}
@@ -294,6 +490,7 @@ export default function SettingsScreen({ navigation }) {
               styles.stepButton,
               { borderColor: colors.border, backgroundColor: colors.card },
             ]}
+            accessibilityLabel="Less"
           >
             <Minus size={16} color={colors.text} />
           </TouchableOpacity>
@@ -308,10 +505,23 @@ export default function SettingsScreen({ navigation }) {
               styles.stepButton,
               { borderColor: colors.border, backgroundColor: colors.card },
             ]}
+            accessibilityLabel="More"
           >
             <Plus size={16} color={colors.text} />
           </TouchableOpacity>
         </View>
+        {isNumberSheet ? (
+          <Text style={[styles.range, { color: colors.textSecondary }]}>
+            Allowed:{' '}
+            {NUMBER_SETTINGS[editingKey].format(
+              NUMBER_SETTINGS[editingKey].min,
+            )}{' '}
+            –{' '}
+            {NUMBER_SETTINGS[editingKey].format(
+              NUMBER_SETTINGS[editingKey].max,
+            )}
+          </Text>
+        ) : null}
         <View style={styles.sheetButtons}>
           <AppButton
             title="Cancel"
@@ -320,7 +530,7 @@ export default function SettingsScreen({ navigation }) {
             onPress={() => setEditingKey(null)}
           />
           <AppButton
-            title="Save"
+            title={busy ? 'Saving…' : 'Save'}
             small={true}
             onPress={() => saveValue(editingKey, draftValue)}
             style={styles.buttonGap}
@@ -328,22 +538,59 @@ export default function SettingsScreen({ navigation }) {
         </View>
       </BottomSheet>
 
-      {/* ---------- Choice sheet (Matching mode / Coordinates) ---------- */}
+      {/* ---------- Choice sheet ---------- */}
       <BottomSheet
+        toast={toast}
         visible={Boolean(isChoiceSheet)}
         title={isChoiceSheet ? CHOICE_SETTINGS[editingKey].label : ''}
         onClose={() => setEditingKey(null)}
       >
-        {isChoiceSheet
+        {isChoiceSheet && settings
           ? CHOICE_SETTINGS[editingKey].options.map(option => (
               <SheetOption
-                key={option}
-                label={option}
-                selected={values[editingKey] === option}
-                onPress={() => saveValue(editingKey, option)}
+                key={String(option.value)}
+                label={option.label}
+                selected={settings[editingKey] === option.value}
+                onPress={() => saveValue(editingKey, option.value)}
               />
             ))
           : null}
+      </BottomSheet>
+
+      {/* ---------- Workstation address sheet ---------- */}
+      <BottomSheet
+        toast={toast}
+        visible={editingKey === 'address'}
+        title="Lab PC address"
+        onClose={() => setEditingKey(null)}
+      >
+        <TextField
+          value={addressText}
+          onChangeText={setAddressText}
+          placeholder="http://192.168.1.20:8000"
+          keyboardType="url"
+          highlighted={true}
+          autoFocus={true}
+        />
+        <Text style={[styles.range, { color: colors.textSecondary }]}>
+          Android emulator: http://10.0.2.2:8000{'\n'}
+          Phone: the Lab PC's Wi-Fi address, port 8000. Start the backend with
+          “.\run.ps1 -BindHost 0.0.0.0” so the phone can reach it.
+        </Text>
+        <View style={styles.sheetButtons}>
+          <AppButton
+            title="Cancel"
+            variant="secondary"
+            small={true}
+            onPress={() => setEditingKey(null)}
+          />
+          <AppButton
+            title={busy ? 'Connecting…' : 'Connect'}
+            small={true}
+            onPress={saveAddress}
+            style={styles.buttonGap}
+          />
+        </View>
       </BottomSheet>
 
       <Toast toast={toast} bottom={60} />
@@ -422,6 +669,24 @@ const styles = StyleSheet.create({
     fontSize: 30,
     minWidth: 150,
     textAlign: 'center',
+  },
+  reset: {
+    fontFamily: fonts.medium,
+    fontSize: 13.5,
+    textAlign: 'right',
+    marginTop: 10,
+  },
+  waiting: {
+    padding: 16,
+    alignItems: 'center',
+    marginTop: 22,
+  },
+  range: {
+    fontFamily: fonts.regular,
+    fontSize: 12.5,
+    lineHeight: 18,
+    textAlign: 'center',
+    marginTop: 8,
   },
   sheetButtons: {
     flexDirection: 'row',

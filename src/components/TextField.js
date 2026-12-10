@@ -8,6 +8,7 @@
  *   value, onChangeText → the text and the function that updates it
  *   suffix              → small grey unit shown on the right ("m", "°")
  *   keyboardType        → e.g. 'numeric' for numbers
+ *   placeholder         → grey hint text while the box is empty
  *   highlighted         → draws a brighter border (used when focused
  *                         in the Rename map sheet)
  *   style               → extra styles
@@ -23,6 +24,7 @@ export default function TextField({
   onChangeText,
   suffix,
   keyboardType = 'default',
+  placeholder,
   highlighted = false,
   autoFocus = false,
   style,
@@ -44,6 +46,8 @@ export default function TextField({
         value={value}
         onChangeText={onChangeText}
         keyboardType={keyboardType}
+        placeholder={placeholder}
+        placeholderTextColor={colors.textSecondary}
         autoFocus={autoFocus}
         style={[styles.input, { color: colors.text }]}
       />

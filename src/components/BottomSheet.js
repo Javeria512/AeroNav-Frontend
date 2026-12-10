@@ -12,6 +12,10 @@
  *   title    → big title at the top ("Notifications")
  *   onClose  → function called when the sheet should close
  *   children → whatever you want to show inside the sheet
+ *   toast    → the screen's toast (from useToast). A <Modal> covers
+ *              the whole screen, so the screen's own toast would be
+ *              hidden behind the sheet (e.g. "A map with this name
+ *              already exists."). The sheet shows it above itself.
  */
 import React from 'react';
 import {
@@ -26,8 +30,15 @@ import { X } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../context/ThemeContext';
 import { fonts } from '../styles/fonts';
+import Toast from './Toast';
 
-export default function BottomSheet({ visible, title, onClose, children }) {
+export default function BottomSheet({
+  visible,
+  title,
+  onClose,
+  children,
+  toast,
+}) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets(); // space taken by the phone's home bar
 
@@ -42,6 +53,9 @@ export default function BottomSheet({ visible, title, onClose, children }) {
       <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         {/* Empty area: tapping it closes the sheet */}
         <Pressable style={styles.flex} onPress={onClose} />
+
+        {/* Messages while the sheet is open, e.g. an error from the Lab PC */}
+        <Toast toast={toast} inline={true} />
 
         <View
           style={[
