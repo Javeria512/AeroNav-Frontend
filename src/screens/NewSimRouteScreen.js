@@ -26,6 +26,7 @@ import {
   TouchableOpacity,
   useWindowDimensions,
   StyleSheet,
+  Alert,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Polyline } from 'react-native-svg';
@@ -70,13 +71,21 @@ function newCheckpointId(points) {
 export default function NewSimRouteScreen({ navigation }) {
   const { colors } = useTheme();
   const { maps, findMap, findSimulation, settings } = useData();
-  const { draft, updateDraft, checkStep1, startProcessing } = useSimulation();
+  const {
+    draft,
+    unsaved,
+    updateDraft,
+    checkStep1,
+    startProcessing,
+    saveDraft,
+  } = useSimulation();
   const { toast, showToast } = useToast();
   const { width: screenWidth } = useWindowDimensions();
 
   const [showChooseMap, setShowChooseMap] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [selectedPointId, setSelectedPointId] = useState(null); // row sheet
+  const [mapTouched, setMapTouched] = useState(false); // finger on the map
   const [movingPointId, setMovingPointId] = useState(null); // next tap moves it
   const [zoomToRoute, setZoomToRoute] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -208,10 +217,41 @@ export default function NewSimRouteScreen({ navigation }) {
   const selectedPoint = points.find(p => p.id === selectedPointId);
   const selectedIndex = points.findIndex(p => p.id === selectedPointId);
 
-  let hintText = 'Tap the map to add a checkpoint';
+  let hintText = 'Tap to add a checkpoint · pinch to zoom';
   if (movingPointId) {
     const index = points.findIndex(p => p.id === movingPointId);
     hintText = 'Tap the new place of ' + (labels[index] || {}).label;
+  }
+
+  function goHome() {
+    navigation.navigate('MainTabs', { screen: 'Home' });
+  }
+
+  /**
+   * close()
+   * X button: like Step 1, unsaved inputs (route, map) are not thrown
+   * away silently - the user can save a draft, discard or stay.
+   */
+  function close() {
+    if (!unsaved) {
+      goHome();
+      return;
+    }
+    Alert.alert('Save this simulation?', 'You can continue it later.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: goHome },
+      {
+        text: 'Save draft',
+        onPress: async () => {
+          try {
+            await saveDraft();
+            goHome();
+          } catch (error) {
+            showToast(error.message);
+          }
+        },
+      },
+    ]);
   }
 
   return (
@@ -221,11 +261,15 @@ export default function NewSimRouteScreen({ navigation }) {
       <StepHeader
         step={2}
         stepTitle="Map & route"
-        onClose={() => navigation.navigate('MainTabs', { screen: 'Home' })}
+        onClose={close}
         onMenu={() => setShowMenu(true)}
       />
 
-      <ScrollView contentContainerStyle={styles.content}>
+      {/* No scrolling while a finger is on the map (it pans the map) */}
+      <ScrollView
+        contentContainerStyle={styles.content}
+        scrollEnabled={!mapTouched}
+      >
         {/* A note from the last run, e.g. "Processing was cancelled." */}
         {savedRecord && savedRecord.note ? (
           <View
@@ -249,6 +293,8 @@ export default function NewSimRouteScreen({ navigation }) {
           dim={0.15}
           fitPoints={zoomToRoute ? points : null}
           onPress={onMapTap}
+          zoomable={true}
+          onGestureChange={setMapTouched}
           style={styles.map}
           overlay={
             map && map.image ? (

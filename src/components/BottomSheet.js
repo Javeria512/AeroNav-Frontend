@@ -6,6 +6,9 @@
  *
  * It is built with React Native's own <Modal>, so no extra library
  * is needed. Tapping the dark area above the sheet closes it.
+ * When the keyboard opens (e.g. the Lab PC address), the sheet moves up
+ * above it: on Android 15 apps are drawn edge to edge and a <Modal> is
+ * not resized for the keyboard, so KeyboardAvoidingView adds the space.
  *
  * Props:
  *   visible  → true to show the sheet
@@ -20,6 +23,7 @@
 import React from 'react';
 import {
   Modal,
+  KeyboardAvoidingView,
   View,
   Text,
   TouchableOpacity,
@@ -50,7 +54,10 @@ export default function BottomSheet({
       onRequestClose={onClose} // Android back button closes the sheet
       statusBarTranslucent={true}
     >
-      <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
+      <KeyboardAvoidingView
+        behavior="padding"
+        style={[styles.backdrop, { backgroundColor: colors.overlay }]}
+      >
         {/* Empty area: tapping it closes the sheet */}
         <Pressable style={styles.flex} onPress={onClose} />
 
@@ -75,7 +82,7 @@ export default function BottomSheet({
           </View>
           {children}
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

@@ -24,9 +24,11 @@ import {
   Text,
   Image,
   ScrollView,
+  KeyboardAvoidingView,
   TouchableOpacity,
   Linking,
   Alert,
+  BackHandler,
   StyleSheet,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -210,6 +212,28 @@ export default function NewSimVideoScreen({ navigation }) {
     ]);
   }
 
+  // Android's back button works like the X button: with a chosen video
+  // it asks before the inputs are lost (it used to leave silently).
+  const closeRef = useRef(close);
+  closeRef.current = close;
+  const asksBeforeLeaving = unsaved && Boolean(draft.video);
+  useEffect(() => {
+    if (!asksBeforeLeaving) {
+      return undefined;
+    }
+    const subscription = BackHandler.addEventListener(
+      'hardwareBackPress',
+      () => {
+        if (!navigation.isFocused()) {
+          return false; // another screen is on top: normal back
+        }
+        closeRef.current();
+        return true;
+      },
+    );
+    return () => subscription.remove();
+  }, [asksBeforeLeaving, navigation]);
+
   /** Continue → Step 2, after checking the inputs. */
   function goToRoute() {
     const problem = checkStep1();
@@ -237,191 +261,209 @@ export default function NewSimVideoScreen({ navigation }) {
         onMenu={() => setShowMenu(true)}
       />
 
-      <ScrollView
-        contentContainerStyle={styles.content}
-        keyboardShouldPersistTaps="handled"
-      >
-        {/* ---------- Video card ---------- */}
-        <View style={cardStyle}>
-          {video ? (
-            <TouchableOpacity activeOpacity={0.9} onPress={playVideo}>
-              {/* This box decides the size; the picture fills it */}
-              <View style={styles.video}>
-                <Image
-                  source={{ uri: apiUrl(video.poster) }}
-                  style={styles.videoImage}
-                />
-                <View
-                  style={[styles.playButton, { backgroundColor: colors.red }]}
-                >
-                  <Play size={18} color="#FFFFFF" fill="#FFFFFF" />
+      {/* The app is drawn edge to edge (Android 15), so the window does
+          not shrink for the keyboard: this makes room, so the name,
+          altitude and FOV fields stay above the keyboard. */}
+      <KeyboardAvoidingView behavior="padding" style={styles.flex}>
+        <ScrollView
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+        >
+          {/* ---------- Video card ---------- */}
+          <View style={cardStyle}>
+            {video ? (
+              <TouchableOpacity activeOpacity={0.9} onPress={playVideo}>
+                {/* This box decides the size; the picture fills it */}
+                <View style={styles.video}>
+                  <Image
+                    source={{ uri: apiUrl(video.poster) }}
+                    style={styles.videoImage}
+                  />
+                  <View
+                    style={[styles.playButton, { backgroundColor: colors.red }]}
+                  >
+                    <Play size={18} color="#FFFFFF" fill="#FFFFFF" />
+                  </View>
+                  <View
+                    style={[
+                      styles.duration,
+                      { backgroundColor: colors.mapChip },
+                    ]}
+                  >
+                    <Text style={styles.durationText}>
+                      {formatClock(video.durationSeconds)}
+                    </Text>
+                  </View>
                 </View>
-                <View
-                  style={[styles.duration, { backgroundColor: colors.mapChip }]}
-                >
-                  <Text style={styles.durationText}>
-                    {formatClock(video.durationSeconds)}
-                  </Text>
-                </View>
-              </View>
-            </TouchableOpacity>
-          ) : (
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={() => setSheet('video')}
-              style={[styles.video, styles.noVideo]}
-            >
-              <Film size={26} color={colors.textSecondary} />
-              <Text style={[styles.noVideoTitle, { color: colors.text }]}>
-                Add the drone video
-              </Text>
-              <Text style={[styles.fileInfo, { color: colors.textSecondary }]}>
-                Downward camera · MP4 or MOV
-              </Text>
-            </TouchableOpacity>
-          )}
-
-          {upload && upload.kind === 'video' ? (
-            <View style={styles.uploadRow}>
-              <View style={styles.rowBetween}>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.fileInfo, styles.flex, { color: colors.text }]}
-                >
-                  Uploading {upload.name}
-                </Text>
-                <Text style={[styles.fileInfo, { color: colors.text }]}>
-                  {Math.round(upload.progress * 100)}%
-                </Text>
-              </View>
-              <ProgressBar value={upload.progress} color={colors.red} />
-              <TouchableOpacity
-                onPress={() => cancelUpload.current && cancelUpload.current()}
-                style={styles.cancelUpload}
-              >
-                <Text style={[styles.cancelText, { color: colors.failRed }]}>
-                  Cancel upload
-                </Text>
               </TouchableOpacity>
-            </View>
-          ) : (
-            <View style={styles.fileRow}>
-              <View style={styles.flex}>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.fileName, { color: colors.text }]}
-                >
-                  {video ? video.fileName : 'No video yet'}
+            ) : (
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={() => setSheet('video')}
+                style={[styles.video, styles.noVideo]}
+              >
+                <Film size={26} color={colors.textSecondary} />
+                <Text style={[styles.noVideoTitle, { color: colors.text }]}>
+                  Add the drone video
                 </Text>
                 <Text
                   style={[styles.fileInfo, { color: colors.textSecondary }]}
                 >
-                  {video
-                    ? videoInfo(video)
-                    : 'Upload one or use one on the Lab PC'}
+                  Downward camera · MP4 or MOV
                 </Text>
+              </TouchableOpacity>
+            )}
+
+            {upload && upload.kind === 'video' ? (
+              <View style={styles.uploadRow}>
+                <View style={styles.rowBetween}>
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.fileInfo,
+                      styles.flex,
+                      { color: colors.text },
+                    ]}
+                  >
+                    Uploading {upload.name}
+                  </Text>
+                  <Text style={[styles.fileInfo, { color: colors.text }]}>
+                    {Math.round(upload.progress * 100)}%
+                  </Text>
+                </View>
+                <ProgressBar value={upload.progress} color={colors.red} />
+                <TouchableOpacity
+                  onPress={() => cancelUpload.current && cancelUpload.current()}
+                  style={styles.cancelUpload}
+                >
+                  <Text style={[styles.cancelText, { color: colors.failRed }]}>
+                    Cancel upload
+                  </Text>
+                </TouchableOpacity>
               </View>
-              <AppButton
-                title={video ? 'Replace' : 'Add'}
-                variant="secondary"
-                small={true}
-                onPress={() => setSheet('video')}
-                style={{ backgroundColor: colors.background }}
+            ) : (
+              <View style={styles.fileRow}>
+                <View style={styles.flex}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.fileName, { color: colors.text }]}
+                  >
+                    {video ? video.fileName : 'No video yet'}
+                  </Text>
+                  <Text
+                    style={[styles.fileInfo, { color: colors.textSecondary }]}
+                  >
+                    {video
+                      ? videoInfo(video)
+                      : 'Upload one or use one on the Lab PC'}
+                  </Text>
+                </View>
+                <AppButton
+                  title={video ? 'Replace' : 'Add'}
+                  variant="secondary"
+                  small={true}
+                  onPress={() => setSheet('video')}
+                  style={{ backgroundColor: colors.background }}
+                />
+              </View>
+            )}
+          </View>
+
+          {/* ---------- Simulation name ---------- */}
+          <SectionLabel text="SIMULATION NAME" style={styles.gap} />
+          <TextField
+            value={draft.name}
+            onChangeText={text => updateDraft({ name: text })}
+            placeholder="e.g. F-7 Markaz to Blue Area"
+          />
+
+          {/* ---------- Altitude and camera FOV side by side ---------- */}
+          <View style={styles.twoColumns}>
+            <View style={styles.column}>
+              <SectionLabel text="ALTITUDE" style={styles.gap} />
+              <TextField
+                value={draft.altitude}
+                onChangeText={text => updateDraft({ altitude: text })}
+                suffix="m"
+                keyboardType="numeric"
               />
             </View>
-          )}
-        </View>
-
-        {/* ---------- Simulation name ---------- */}
-        <SectionLabel text="SIMULATION NAME" style={styles.gap} />
-        <TextField
-          value={draft.name}
-          onChangeText={text => updateDraft({ name: text })}
-          placeholder="e.g. F-7 Markaz to Blue Area"
-        />
-
-        {/* ---------- Altitude and camera FOV side by side ---------- */}
-        <View style={styles.twoColumns}>
-          <View style={styles.column}>
-            <SectionLabel text="ALTITUDE" style={styles.gap} />
-            <TextField
-              value={draft.altitude}
-              onChangeText={text => updateDraft({ altitude: text })}
-              suffix="m"
-              keyboardType="numeric"
-            />
+            <View style={styles.columnSpacer} />
+            <View style={styles.column}>
+              <SectionLabel text="CAMERA FOV" style={styles.gap} />
+              <TextField
+                value={draft.fov}
+                onChangeText={text => updateDraft({ fov: text })}
+                suffix="°"
+                keyboardType="numeric"
+              />
+            </View>
           </View>
-          <View style={styles.columnSpacer} />
-          <View style={styles.column}>
-            <SectionLabel text="CAMERA FOV" style={styles.gap} />
-            <TextField
-              value={draft.fov}
-              onChangeText={text => updateDraft({ fov: text })}
-              suffix="°"
-              keyboardType="numeric"
-            />
-          </View>
-        </View>
-        <Text style={[styles.hint, { color: colors.textSecondary }]}>
-          Altitude 20 – 500 m above the ground · diagonal FOV 30 – 150°
-        </Text>
+          <Text style={[styles.hint, { color: colors.textSecondary }]}>
+            Altitude 20 – 500 m above the ground · diagonal FOV 30 – 150°
+          </Text>
 
-        {/* ---------- GPS log (.SRT) card ---------- */}
-        {upload && upload.kind === 'gps' ? (
-          <View style={[cardStyle, styles.srtCard, styles.uploadingGps]}>
-            <Text
-              numberOfLines={1}
-              style={[styles.fileInfo, { color: colors.text }]}
-            >
-              Uploading {upload.name} · {Math.round(upload.progress * 100)}%
-            </Text>
-            <ProgressBar value={upload.progress} color={colors.red} />
-          </View>
-        ) : draft.gpsLog ? (
-          <View style={[cardStyle, styles.srtCard]}>
-            <MapPin size={18} color={colors.blue} />
-            <View style={styles.srtTexts}>
+          {/* ---------- GPS log (.SRT) card ---------- */}
+          {upload && upload.kind === 'gps' ? (
+            <View style={[cardStyle, styles.srtCard, styles.uploadingGps]}>
               <Text
                 numberOfLines={1}
-                style={[styles.fileName, { color: colors.text }]}
+                style={[styles.fileInfo, { color: colors.text }]}
               >
-                {draft.gpsLog.fileName}
+                Uploading {upload.name} · {Math.round(upload.progress * 100)}%
               </Text>
-              <Text style={[styles.fileInfo, { color: colors.textSecondary }]}>
-                GPS log · only used to grade accuracy
-              </Text>
+              <ProgressBar value={upload.progress} color={colors.red} />
             </View>
+          ) : draft.gpsLog ? (
+            <View style={[cardStyle, styles.srtCard]}>
+              <MapPin size={18} color={colors.blue} />
+              <View style={styles.srtTexts}>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.fileName, { color: colors.text }]}
+                >
+                  {draft.gpsLog.fileName}
+                </Text>
+                <Text
+                  style={[styles.fileInfo, { color: colors.textSecondary }]}
+                >
+                  GPS log · only used to grade accuracy
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={removeGpsLog}
+                hitSlop={10}
+                accessibilityLabel="Remove GPS log"
+              >
+                <X size={16} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+          ) : (
             <TouchableOpacity
-              onPress={removeGpsLog}
-              hitSlop={10}
-              accessibilityLabel="Remove GPS log"
+              activeOpacity={0.8}
+              onPress={() => setSheet('gps')}
+              style={[styles.card, styles.srtCard, styles.addGps]}
             >
-              <X size={16} color={colors.textSecondary} />
+              <Plus size={18} color={colors.textSecondary} />
+              <View style={styles.srtTexts}>
+                <Text style={[styles.addGpsTitle, { color: colors.text }]}>
+                  Add GPS log (optional)
+                </Text>
+                <Text
+                  style={[styles.fileInfo, { color: colors.textSecondary }]}
+                >
+                  DJI .SRT or .CSV · only used to grade accuracy
+                </Text>
+              </View>
             </TouchableOpacity>
-          </View>
-        ) : (
-          <TouchableOpacity
-            activeOpacity={0.8}
-            onPress={() => setSheet('gps')}
-            style={[styles.card, styles.srtCard, styles.addGps]}
-          >
-            <Plus size={18} color={colors.textSecondary} />
-            <View style={styles.srtTexts}>
-              <Text style={[styles.addGpsTitle, { color: colors.text }]}>
-                Add GPS log (optional)
-              </Text>
-              <Text style={[styles.fileInfo, { color: colors.textSecondary }]}>
-                DJI .SRT or .CSV · only used to grade accuracy
-              </Text>
-            </View>
-          </TouchableOpacity>
-        )}
-      </ScrollView>
+          )}
+        </ScrollView>
 
-      {/* ---------- Continue button fixed at the bottom ---------- */}
-      <View style={[styles.footer, { borderTopColor: colors.divider }]}>
-        <AppButton title="Continue" onPress={goToRoute} />
-      </View>
+        {/* ---------- Continue button fixed at the bottom ---------- */}
+        <View style={[styles.footer, { borderTopColor: colors.divider }]}>
+          <AppButton title="Continue" onPress={goToRoute} />
+        </View>
+      </KeyboardAvoidingView>
 
       {/* ---------- Choose a video ---------- */}
       <BottomSheet

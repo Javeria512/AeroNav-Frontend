@@ -83,6 +83,7 @@ export default function ReportScreen({ navigation, route }) {
   const [simulation, setSimulation] = useState(null);
   const [report, setReport] = useState(null);
   const [loadError, setLoadError] = useState('');
+  const [mapTouched, setMapTouched] = useState(false); // finger on the map
   const [loadCount, setLoadCount] = useState(0); // "Try again" adds 1
   const [showExport, setShowExport] = useState(false);
 
@@ -234,7 +235,11 @@ export default function ReportScreen({ navigation, route }) {
         onRightPress={() => setShowExport(true)}
       />
 
-      <ScrollView contentContainerStyle={styles.content}>
+      {/* No scrolling while a finger is on the map (it pans the map) */}
+      <ScrollView
+        contentContainerStyle={styles.content}
+        scrollEnabled={!mapTouched}
+      >
         {/* ---------- Verdict ---------- */}
         <View style={styles.verdictRow}>
           <View
@@ -265,6 +270,8 @@ export default function ReportScreen({ navigation, route }) {
           map={map}
           height={mapWidth / MAP_ASPECT}
           fitPoints={routePoints}
+          zoomable={true}
+          onGestureChange={setMapTouched}
           dim={0.1}
           style={styles.map}
         >

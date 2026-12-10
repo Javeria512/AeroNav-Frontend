@@ -8,15 +8,27 @@
  *   value, onChangeText → the text and the function that updates it
  *   placeholder         → grey hint text
  *   autoFocus           → open the keyboard straight away
- *   onSubmit            → optional: called when the keyboard's
- *                         "search" key is pressed
+ *   onSubmit            → optional: function(text) called when the
+ *                         keyboard's "search" key is pressed. It gets
+ *                         the text of the box itself: after very fast
+ *                         typing `value` may still miss the last letters.
+ *   onClear             → optional: shows an × while there is text;
+ *                         called when it is pressed
+ *   busy                → true while a search runs (spinner instead
+ *                         of the magnifying glass)
  *   onMap               → true when the box sits on the satellite map
  *                         (dark chip): the text is then always light
  *   style               → extra styles for the outer box
  */
 import React from 'react';
-import { View, TextInput, StyleSheet } from 'react-native';
-import { Search } from 'lucide-react-native';
+import {
+  View,
+  TextInput,
+  TouchableOpacity,
+  ActivityIndicator,
+  StyleSheet,
+} from 'react-native';
+import { Search, X } from 'lucide-react-native';
 import { useTheme } from '../context/ThemeContext';
 import { fonts } from '../styles/fonts';
 import { RADIUS } from '../styles/layout';
@@ -27,6 +39,8 @@ export default function SearchBar({
   placeholder,
   autoFocus = false,
   onSubmit,
+  onClear,
+  busy = false,
   onMap = false,
   style,
 }) {
@@ -42,7 +56,11 @@ export default function SearchBar({
         style,
       ]}
     >
-      <Search size={16} color={hintColor} />
+      {busy ? (
+        <ActivityIndicator size="small" color={hintColor} />
+      ) : (
+        <Search size={16} color={hintColor} />
+      )}
       <TextInput
         value={value}
         onChangeText={onChangeText}
@@ -50,9 +68,19 @@ export default function SearchBar({
         placeholderTextColor={hintColor}
         autoFocus={autoFocus}
         returnKeyType="search"
-        onSubmitEditing={onSubmit}
+        onSubmitEditing={event => onSubmit && onSubmit(event.nativeEvent.text)}
         style={[styles.input, { color: textColor }]}
       />
+      {onClear && value ? (
+        <TouchableOpacity
+          onPress={onClear}
+          hitSlop={10}
+          style={styles.clear}
+          accessibilityLabel="Clear the search"
+        >
+          <X size={16} color={hintColor} />
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 }
@@ -72,5 +100,8 @@ const styles = StyleSheet.create({
     fontFamily: fonts.regular,
     fontSize: 15,
     paddingVertical: 0, // removes extra Android padding
+  },
+  clear: {
+    marginLeft: 8,
   },
 });

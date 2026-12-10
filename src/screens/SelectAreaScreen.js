@@ -4,8 +4,11 @@
  * Lets the user choose a rectangle on the live satellite map and have
  * the workstation download it as a new offline map.
  *
- *  - Drag the map with one finger to move it, + / – to zoom.
- *  - Search a place (OpenStreetMap search on the workstation).
+ *  - Drag the map with one finger to move it; pinch with two fingers,
+ *    double tap or + / – to zoom (all smooth, see SlippyMap.js).
+ *  - Search a place (OpenStreetMap search on the workstation), or type
+ *    coordinates such as "33.72, 73.04" (works without internet).
+ *    A red pin marks the place that was found.
  *  - Drag the 4 white corners to change the area.
  *  - Choose the resolution (0.3 / 0.5 / 1 m/px).
  *  - AREA, TILES and SIZE come from the workstation (POST /api/maps/estimate),
@@ -22,6 +25,7 @@ import {
   View,
   Text,
   ScrollView,
+  KeyboardAvoidingView,
   TouchableOpacity,
   StyleSheet,
   useWindowDimensions,
@@ -43,7 +47,7 @@ import DraggableCorner from '../components/DraggableCorner';
 import ProgressBar from '../components/ProgressBar';
 import Toast, { useToast } from '../components/Toast';
 import * as aeronav from '../api/aeronav';
-import { worldToLatLng, distanceInMeters } from '../utils/geo';
+import { worldPixel, worldToLatLng, distanceInMeters } from '../utils/geo';
 import { withCommas } from '../utils/format';
 
 const SMALLEST_BOX = 60; // the box cannot be smaller than 60 points
@@ -55,6 +59,27 @@ const MIN_AREA_KM2 = 0.1;
 const MAX_AREA_KM2 = 25;
 // Where the map starts when there are no maps yet (Islamabad)
 const FALLBACK_CENTER = { lat: 33.7215, lng: 73.0565 };
+const PIN_SIZE = 26;
+
+/**
+ * parseCoordinates(text)
+ * "33.7215, 73.0433" (or with a space) → { lat, lng }; null when the
+ * text is not two numbers inside the valid range.
+ */
+export function parseCoordinates(text) {
+  const match = text
+    .trim()
+    .match(/^(-?\d+(?:\.\d+)?)\s*[,\s]\s*(-?\d+(?:\.\d+)?)$/);
+  if (!match) {
+    return null;
+  }
+  const lat = Number(match[1]);
+  const lng = Number(match[2]);
+  if (Math.abs(lat) > 85 || Math.abs(lng) > 180) {
+    return null;
+  }
+  return { lat, lng };
+}
 
 /** Keeps a number between min and max. */
 function clamp(value, min, max) {
@@ -92,6 +117,9 @@ export default function SelectAreaScreen({ navigation }) {
   });
   const [zoom, setZoom] = useState(15);
   const [mapSize, setMapSize] = useState({ width: 0, height: 0 });
+  const mapRef = useRef(null); // SlippyMap: zoomBy(step), jumpTo(view)
+  const [found, setFound] = useState(null); // place of the last search (red pin)
+  const [searching, setSearching] = useState(false);
 
   const [searchText, setSearchText] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -198,6 +226,14 @@ export default function SelectAreaScreen({ navigation }) {
         { lat: bounds.south, lng: bounds.west },
       ) / 1000;
   }
+  // Position of the search pin inside the map box
+  let pin = null;
+  if (found && mapSize.width > 0) {
+    const origin = viewOrigin(center, zoom, mapSize.width, mapSize.height);
+    const p = worldPixel(found.lat, found.lng, zoom);
+    pin = { x: p.x - origin.x, y: p.y - origin.y };
+  }
+
   // A text that changes whenever the area changes (for the effect below)
   const boundsKey = bounds
     ? [bounds.north, bounds.south, bounds.west, bounds.east]
@@ -246,34 +282,70 @@ export default function SelectAreaScreen({ navigation }) {
     showToast('Resolution ' + value + ' m/px');
   }
 
+  /** The view changed (drag, pinch, buttons, search). */
+  function onChangeView(view) {
+    setCenter(view.center);
+    setZoom(view.zoom);
+  }
+
+  /** + / – buttons: smooth zoom to the next whole level. */
   function changeZoom(step) {
-    setZoom(z => clamp(z + step, MIN_ZOOM, MAX_ZOOM));
+    if (mapRef.current) {
+      mapRef.current.zoomBy(step);
+    }
   }
 
   /**
    * goToPlace(place)
-   * Moves the map to a search result.
+   * Moves the map to a search result and marks it with a pin.
    */
   function goToPlace(place) {
     setSearchResults([]);
-    setCenter({ lat: place.lat, lng: place.lng });
+    // Zoom 16 shows about 0.5 km across the box: a good area to download
+    let newZoom = 16;
     if (place.bbox && mapSize.width > 0) {
-      setZoom(zoomForBounds(place.bbox, mapSize.width * 0.66));
+      // Not closer than 16: the box would be smaller than the 0.1 km² minimum
+      newZoom = Math.min(16, zoomForBounds(place.bbox, mapSize.width * 0.66));
     }
-    if (!mapName) {
+    const target = {
+      center: { lat: place.lat, lng: place.lng },
+      zoom: newZoom,
+    };
+    if (mapRef.current) {
+      mapRef.current.jumpTo(target);
+    } else {
+      onChangeView(target);
+    }
+    setFound({ lat: place.lat, lng: place.lng });
+    if (!mapName && place.label) {
       setMapName(place.label.split(',')[0]);
     }
   }
 
-  /** Searches the typed place (GET /api/geocode). */
-  async function search() {
-    const text = searchText.trim();
+  /**
+   * search()
+   * Coordinates ("33.72, 73.04") go straight to the place; other text is
+   * searched on the workstation (GET /api/geocode). One result opens at
+   * once, several open a list (the same place twice is shown once).
+   */
+  async function search(typed) {
+    // The text from the keyboard's search key is the newest one
+    const text = (typeof typed === 'string' ? typed : searchText).trim();
+    const point = parseCoordinates(text);
+    if (point) {
+      goToPlace({ lat: point.lat, lng: point.lng, label: '' });
+      return;
+    }
     if (text.length < 2) {
       showToast('Type at least two characters');
       return;
     }
+    setSearching(true);
     try {
-      const results = await aeronav.searchPlace(text);
+      const places = await aeronav.searchPlace(text);
+      const results = places.filter(
+        (place, i) => places.findIndex(p => p.label === place.label) === i,
+      );
       if (results.length === 0) {
         showToast('No place found for “' + text + '”');
       } else if (results.length === 1) {
@@ -283,7 +355,16 @@ export default function SelectAreaScreen({ navigation }) {
       }
     } catch (error) {
       showToast(error.message);
+    } finally {
+      setSearching(false);
     }
+  }
+
+  /** Empties the search box and removes the pin. */
+  function clearSearch() {
+    setSearchText('');
+    setFound(null);
+    setSearchResults([]);
   }
 
   /** Starts the download on the workstation. */
@@ -366,203 +447,235 @@ export default function SelectAreaScreen({ navigation }) {
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
-      <ScrollView keyboardShouldPersistTaps="handled" scrollEnabled={!dragging}>
-        {/* ---------- Satellite map with the selection box ---------- */}
-        <SlippyMap
-          center={center}
-          zoom={zoom}
-          height={mapHeight}
-          onChangeCenter={setCenter}
-          onLayoutSize={onMapSize}
-          onDragChange={setDragging}
+      {/* Room for the keyboard (Android 15 draws the app edge to edge,
+          so the window does not shrink): the map name stays visible */}
+      <KeyboardAvoidingView behavior="padding" style={styles.flex}>
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          scrollEnabled={!dragging}
         >
-          {box ? (
-            <>
-              {/* The white rectangle */}
+          {/* ---------- Satellite map with the selection box ---------- */}
+          <SlippyMap
+            ref={mapRef}
+            center={center}
+            zoom={zoom}
+            minZoom={MIN_ZOOM}
+            maxZoom={MAX_ZOOM}
+            height={mapHeight}
+            onChangeView={onChangeView}
+            onLayoutSize={onMapSize}
+            onDragChange={setDragging}
+          >
+            {/* Red pin on the place that was searched */}
+            {pin ? (
               <View
                 pointerEvents="none"
                 style={[
-                  styles.box,
+                  styles.pin,
                   {
-                    left: box.left,
-                    top: box.top,
-                    width: box.right - box.left,
-                    height: box.bottom - box.top,
-                  },
-                ]}
-              />
-              {/* Size label inside the top of the box */}
-              <View
-                pointerEvents="none"
-                style={[
-                  styles.sizeLabel,
-                  {
-                    top: box.top + 14,
-                    left: (box.left + box.right) / 2 - 60,
+                    left: pin.x - PIN_SIZE / 2,
+                    top: pin.y - PIN_SIZE / 2,
+                    borderColor: colors.red,
                   },
                 ]}
               >
-                <Text style={styles.sizeLabelText}>
-                  {widthKm.toFixed(2)} × {heightKm.toFixed(2)} km
-                </Text>
+                <View
+                  style={[styles.pinDot, { backgroundColor: colors.red }]}
+                />
               </View>
-              {/* The 4 corners the user can drag */}
-              <DraggableCorner {...cornerProps('topLeft', box.left, box.top)} />
-              <DraggableCorner
-                {...cornerProps('topRight', box.right, box.top)}
-              />
-              <DraggableCorner
-                {...cornerProps('bottomLeft', box.left, box.bottom)}
-              />
-              <DraggableCorner
-                {...cornerProps('bottomRight', box.right, box.bottom)}
-              />
-            </>
-          ) : null}
+            ) : null}
+            {box ? (
+              <>
+                {/* The white rectangle */}
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.box,
+                    {
+                      left: box.left,
+                      top: box.top,
+                      width: box.right - box.left,
+                      height: box.bottom - box.top,
+                    },
+                  ]}
+                />
+                {/* Size label inside the top of the box */}
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.sizeLabel,
+                    {
+                      top: box.top + 14,
+                      left: (box.left + box.right) / 2 - 60,
+                    },
+                  ]}
+                >
+                  <Text style={styles.sizeLabelText}>
+                    {widthKm.toFixed(2)} × {heightKm.toFixed(2)} km
+                  </Text>
+                </View>
+                {/* The 4 corners the user can drag */}
+                <DraggableCorner
+                  {...cornerProps('topLeft', box.left, box.top)}
+                />
+                <DraggableCorner
+                  {...cornerProps('topRight', box.right, box.top)}
+                />
+                <DraggableCorner
+                  {...cornerProps('bottomLeft', box.left, box.bottom)}
+                />
+                <DraggableCorner
+                  {...cornerProps('bottomRight', box.right, box.bottom)}
+                />
+              </>
+            ) : null}
 
-          {/* Back button + search box on top of the map */}
-          <View style={[styles.topBar, { top: insets.top + 8 }]}>
-            <TouchableOpacity
-              onPress={() => navigation.goBack()}
-              style={[styles.backButton, { backgroundColor: colors.mapChip }]}
-              accessibilityLabel="Back"
-            >
-              <ChevronLeft size={20} color="#FFFFFF" />
-            </TouchableOpacity>
-            <SearchBar
-              value={searchText}
-              onChangeText={setSearchText}
-              onSubmit={search}
-              placeholder="Search a place"
-              onMap={true}
-              style={[
-                styles.search,
-                styles.noBorder,
-                { backgroundColor: colors.mapChip },
-              ]}
+            {/* Back button + search box on top of the map */}
+            <View style={[styles.topBar, { top: insets.top + 8 }]}>
+              <TouchableOpacity
+                onPress={() => navigation.goBack()}
+                style={[styles.backButton, { backgroundColor: colors.mapChip }]}
+                accessibilityLabel="Back"
+              >
+                <ChevronLeft size={20} color="#FFFFFF" />
+              </TouchableOpacity>
+              <SearchBar
+                value={searchText}
+                onChangeText={setSearchText}
+                onSubmit={search}
+                onClear={clearSearch}
+                busy={searching}
+                placeholder="Search a place or lat, lng"
+                onMap={true}
+                style={[
+                  styles.search,
+                  styles.noBorder,
+                  { backgroundColor: colors.mapChip },
+                ]}
+              />
+            </View>
+
+            {/* Zoom buttons */}
+            <View style={styles.zoomButtons}>
+              <TouchableOpacity
+                onPress={() => changeZoom(1)}
+                style={[styles.zoomButton, { backgroundColor: colors.mapChip }]}
+                accessibilityLabel="Zoom in"
+              >
+                <Plus size={18} color="#FFFFFF" />
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => changeZoom(-1)}
+                style={[
+                  styles.zoomButton,
+                  styles.zoomGap,
+                  { backgroundColor: colors.mapChip },
+                ]}
+                accessibilityLabel="Zoom out"
+              >
+                <Minus size={18} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.credit}>Imagery © Esri, Maxar</Text>
+          </SlippyMap>
+
+          {/* ---------- Form under the map ---------- */}
+          <View style={styles.panel}>
+            <View style={styles.rowBetween}>
+              <Text style={[styles.panelTitle, { color: colors.text }]}>
+                New map
+              </Text>
+              <Text style={[styles.hint, { color: colors.textSecondary }]}>
+                Pinch to zoom · drag the corners
+              </Text>
+            </View>
+
+            <Text style={[styles.label, { color: colors.textMuted }]}>
+              MAP NAME
+            </Text>
+            <TextField
+              value={mapName}
+              onChangeText={setMapName}
+              placeholder="e.g. Islamabad F-7 north"
             />
-          </View>
 
-          {/* Zoom buttons */}
-          <View style={styles.zoomButtons}>
-            <TouchableOpacity
-              onPress={() => changeZoom(1)}
-              style={[styles.zoomButton, { backgroundColor: colors.mapChip }]}
-              accessibilityLabel="Zoom in"
-            >
-              <Plus size={18} color="#FFFFFF" />
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => changeZoom(-1)}
+            <View style={styles.gap}>
+              <SegmentedControl
+                options={[
+                  { key: '0.3', label: '0.3 m/px' },
+                  { key: '0.5', label: '0.5 m/px' },
+                  { key: '1', label: '1 m/px' },
+                ]}
+                selected={resolution}
+                onChange={onResolutionChange}
+              />
+            </View>
+
+            {/* AREA / TILES / SIZE (from the workstation) */}
+            <View
               style={[
-                styles.zoomButton,
-                styles.zoomGap,
-                { backgroundColor: colors.mapChip },
+                styles.statsCard,
+                { backgroundColor: colors.card, borderColor: colors.border },
               ]}
-              accessibilityLabel="Zoom out"
             >
-              <Minus size={18} color="#FFFFFF" />
-            </TouchableOpacity>
-          </View>
-          <Text style={styles.credit}>Imagery © Esri, Maxar</Text>
-        </SlippyMap>
+              <View
+                style={[styles.statCell, { borderRightColor: colors.divider }]}
+              >
+                <Text style={[styles.label, { color: colors.textMuted }]}>
+                  AREA
+                </Text>
+                <View style={styles.valueRow}>
+                  <Text style={[styles.statValue, { color: colors.text }]}>
+                    {areaKm2.toFixed(areaKm2 < 1 ? 2 : 1)}
+                  </Text>
+                  <Text style={[styles.unit, { color: colors.textSecondary }]}>
+                    km²
+                  </Text>
+                </View>
+              </View>
+              <View
+                style={[styles.statCell, { borderRightColor: colors.divider }]}
+              >
+                <Text style={[styles.label, { color: colors.textMuted }]}>
+                  TILES
+                </Text>
+                <Text style={[styles.statValue, { color: colors.text }]}>
+                  {estimate ? withCommas(estimate.mapTiles) : '—'}
+                </Text>
+              </View>
+              <View style={styles.statCellLast}>
+                <Text style={[styles.label, { color: colors.textMuted }]}>
+                  SIZE
+                </Text>
+                <View style={styles.valueRow}>
+                  <Text style={[styles.statValue, { color: colors.text }]}>
+                    {estimate ? Math.max(1, Math.round(estimate.sizeMb)) : '—'}
+                  </Text>
+                  <Text style={[styles.unit, { color: colors.textSecondary }]}>
+                    MB
+                  </Text>
+                </View>
+              </View>
+            </View>
+            {areaProblem ? (
+              <Text style={[styles.error, { color: colors.failRed }]}>
+                {areaProblem}
+              </Text>
+            ) : null}
 
-        {/* ---------- Form under the map ---------- */}
-        <View style={styles.panel}>
-          <View style={styles.rowBetween}>
-            <Text style={[styles.panelTitle, { color: colors.text }]}>
-              New map
-            </Text>
-            <Text style={[styles.hint, { color: colors.textSecondary }]}>
-              Drag the map or the corners
-            </Text>
-          </View>
-
-          <Text style={[styles.label, { color: colors.textMuted }]}>
-            MAP NAME
-          </Text>
-          <TextField
-            value={mapName}
-            onChangeText={setMapName}
-            placeholder="e.g. Islamabad F-7 north"
-          />
-
-          <View style={styles.gap}>
-            <SegmentedControl
-              options={[
-                { key: '0.3', label: '0.3 m/px' },
-                { key: '0.5', label: '0.5 m/px' },
-                { key: '1', label: '1 m/px' },
-              ]}
-              selected={resolution}
-              onChange={onResolutionChange}
+            <AppButton
+              title={starting ? 'Starting…' : 'Download map'}
+              Icon={Download}
+              onPress={startDownload}
+              style={styles.downloadButton}
             />
-          </View>
-
-          {/* AREA / TILES / SIZE (from the workstation) */}
-          <View
-            style={[
-              styles.statsCard,
-              { backgroundColor: colors.card, borderColor: colors.border },
-            ]}
-          >
-            <View
-              style={[styles.statCell, { borderRightColor: colors.divider }]}
-            >
-              <Text style={[styles.label, { color: colors.textMuted }]}>
-                AREA
-              </Text>
-              <View style={styles.valueRow}>
-                <Text style={[styles.statValue, { color: colors.text }]}>
-                  {areaKm2.toFixed(areaKm2 < 1 ? 2 : 1)}
-                </Text>
-                <Text style={[styles.unit, { color: colors.textSecondary }]}>
-                  km²
-                </Text>
-              </View>
-            </View>
-            <View
-              style={[styles.statCell, { borderRightColor: colors.divider }]}
-            >
-              <Text style={[styles.label, { color: colors.textMuted }]}>
-                TILES
-              </Text>
-              <Text style={[styles.statValue, { color: colors.text }]}>
-                {estimate ? withCommas(estimate.mapTiles) : '—'}
-              </Text>
-            </View>
-            <View style={styles.statCellLast}>
-              <Text style={[styles.label, { color: colors.textMuted }]}>
-                SIZE
-              </Text>
-              <View style={styles.valueRow}>
-                <Text style={[styles.statValue, { color: colors.text }]}>
-                  {estimate ? Math.max(1, Math.round(estimate.sizeMb)) : '—'}
-                </Text>
-                <Text style={[styles.unit, { color: colors.textSecondary }]}>
-                  MB
-                </Text>
-              </View>
-            </View>
-          </View>
-          {areaProblem ? (
-            <Text style={[styles.error, { color: colors.failRed }]}>
-              {areaProblem}
+            <Text style={[styles.footer, { color: colors.textSecondary }]}>
+              Prepared on Lab PC · works offline after download
             </Text>
-          ) : null}
-
-          <AppButton
-            title={starting ? 'Starting…' : 'Download map'}
-            Icon={Download}
-            onPress={startDownload}
-            style={styles.downloadButton}
-          />
-          <Text style={[styles.footer, { color: colors.textSecondary }]}>
-            Prepared on Lab PC · works offline after download
-          </Text>
-          <View style={{ height: insets.bottom + 10 }} />
-        </View>
-      </ScrollView>
+            <View style={{ height: insets.bottom + 10 }} />
+          </View>
+        </ScrollView>
+      </KeyboardAvoidingView>
 
       {/* ---------- Search results ---------- */}
       <BottomSheet
@@ -632,6 +745,21 @@ const styles = StyleSheet.create({
     position: 'absolute',
     borderWidth: 2,
     borderColor: '#FFFFFF',
+  },
+  pin: {
+    position: 'absolute',
+    width: PIN_SIZE,
+    height: PIN_SIZE,
+    borderRadius: PIN_SIZE / 2,
+    borderWidth: 2,
+    backgroundColor: 'rgba(214,40,40,0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pinDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
   sizeLabel: {
     position: 'absolute',

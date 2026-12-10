@@ -227,6 +227,7 @@ function ReplayMap({
       fitPoints={followDrone && position ? null : points}
       follow={followDrone && position ? position : null}
       followZoom={3}
+      zoomable={true}
       overlay={map && map.image ? overlay : null}
     >
       {project => {
